@@ -1,0 +1,39 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local datasets and downloaded resources
+/flickr30k-images
+/train2014
+/val2014
+/downloaded_resources/
+
+# Images and figure exports
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.webp
+*.tif
+*.tiff
+*.svg
+*.ico
+*.pdf
+
+# Model weights and serialized models
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.h5
+*.hdf5
+*.pb
+*.tflite
+*.joblib
+
+# Common local/editor files
+.DS_Store
+.idea/
+.vscode/

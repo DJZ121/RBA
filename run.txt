@@ -1,0 +1,33 @@
+CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python train.py \
+  --config configs/Retrieval_flickr_train.yaml \
+  --source_model ALBEF \
+  --source_ckpt /home/djz/disk8t/djz/dataset_model/model \
+  --epochs 40 --batch_size 2 --lr 2e-4 \
+  --eps 12 --temperature 0.1 --alpha 0.1 \
+  --save_dir output
+
+output/ALBEF/flickr30k/
+├── image-model-39.pth    # 图像生成器权重（最终版用-39，即第40轮）
+├── image-z-39.pth        # 图像生成器噪声种子
+├── text-model-39.pth     # 文本生成器权重
+├── text-z-39.pth         # 文本生成器噪声种子
+├── uap_noise-39.pth      # 图像 UAP（最终产物，加到图片上）
+└── uap_embedding-39.pth  # 文本 UAP（最终产物，映射为对抗词）
+
+
+python eval.py \
+  --config configs/Retrieval_flickr_test.yaml \
+  --source_model ALBEF \
+  --checkpoint /home/djz/disk8t/djz/dataset_model/model \
+  --load_dir output \
+  --epoch 39
+
+outputs/result/ALBEF_flickr30k.xlsx
+
+
+conda activate /home/djz/disk8t/djz/envs/CPGC
+python plot_paper_figures.py \
+  --result_xlsx outputs/result_2k/ALBEF_flickr30k.xlsx \
+  --uap_path output_2k/ALBEF/flickr30k/uap_noise-9.pth \
+  --output_dir outputs/paper_figures/result_2k \
+  --source_model ALBEF
