@@ -26,11 +26,25 @@ MODEL_LABELS = {
     "ViT-B/16": "CLIP-ViT",
     "RN101": "CLIP-CNN",
 }
+STD_MODEL_NAMES = {
+    "ALBEF": "ALBEF",
+    "TCL": "TCL",
+    "BLIP": "BLIP",
+    "XVLM": "XVLM",
+    "ViT-B/16": "CLIP_ViT",
+    "RN101": "CLIP_CNN",
+}
+DATASET_SIZES = {
+    "flickr30k": {"TR": 1000, "IR": 5000},
+    "mscoco": {"TR": 5000, "IR": 25000},
+}
 K_LABELS = ["R@1", "R@5", "R@10"]
 TR_COLOR = "#3568A8"
 IR_COLOR = "#D56A3C"
 ACCENT = "#2F9C95"
 GRID = "#D7DCE2"
+CLEAN_COLOR = "#2F9C95"
+RETAINED_COLOR = "#E6A23C"
 
 
 def ensure_dir(path):
@@ -71,6 +85,56 @@ def read_eval_xlsx(path):
     if parsed.empty:
         raise ValueError(f"No C-PGC evaluation columns found in {path}")
     return parsed
+
+
+def read_clean_recall(index_dir, dataset):
+    if dataset not in DATASET_SIZES:
+        raise ValueError(f"Unsupported dataset for clean baseline sizes: {dataset}")
+
+    rows = []
+    index_dir = Path(index_dir) / dataset
+    for model in MODEL_ORDER:
+        std_name = STD_MODEL_NAMES[model]
+        for metric, prefix in [("TR", "tr"), ("IR", "ir")]:
+            denominator = DATASET_SIZES[dataset][metric]
+            for i, k in enumerate([1, 5, 10]):
+                path = index_dir / f"{std_name}_{prefix}{k}_rank_index.npy"
+                if not path.exists():
+                    raise FileNotFoundError(f"Missing clean rank index: {path}")
+                correct_count = len(np.load(path))
+                rows.append({
+                    "model": model,
+                    "label": MODEL_LABELS[model],
+                    "k": K_LABELS[i],
+                    "k_index": i,
+                    "metric": metric,
+                    "correct_count": correct_count,
+                    "total_count": denominator,
+                    "clean_recall": 100.0 * correct_count / denominator,
+                })
+    return pd.DataFrame(rows)
+
+
+def combine_clean_and_attack(clean, results):
+    attack = results.melt(
+        id_vars=["model", "label", "k", "k_index"],
+        value_vars=["TR", "IR"],
+        var_name="metric",
+        value_name="asr",
+    )
+    combined = clean.merge(
+        attack[["model", "k", "metric", "asr"]],
+        on=["model", "k", "metric"],
+        how="inner",
+        validate="one_to_one",
+    )
+    combined["retained_clean_correct"] = (
+        combined["clean_recall"] * (1.0 - combined["asr"] / 100.0)
+    )
+    combined["clean_correct_drop"] = (
+        combined["clean_recall"] - combined["retained_clean_correct"]
+    )
+    return combined
 
 
 def prettify_axis(ax):
@@ -115,7 +179,7 @@ def plot_asr_r1_bars(results, output_dir, source_model):
     if source_model in list(r1["model"]):
         src_idx = int(r1.index[r1["model"] == source_model][0] - r1.index.min())
         ax.axvspan(src_idx - 0.5, src_idx + 0.5, color="#F3E9D2", alpha=0.55, zorder=0)
-        ax.text(src_idx, 102.5, "white-box", ha="center", va="top", fontsize=9, color="#7A5525")
+        ax.text(src_idx, 96.5, "white-box", ha="center", va="center", fontsize=9, color="#7A5525")
 
     add_bar_labels(ax, bars_tr)
     add_bar_labels(ax, bars_ir)
@@ -124,7 +188,7 @@ def plot_asr_r1_bars(results, output_dir, source_model):
     ax.set_ylabel("ASR (%)", fontsize=11)
     ax.set_ylim(0, 106)
     ax.set_title(f"Universal Attack Success Rate at R@1 ({source_model} source)", fontsize=13, weight="bold")
-    ax.legend(frameon=False, ncol=2, loc="upper left")
+    ax.legend(frameon=False, ncol=2, loc="upper right")
     prettify_axis(ax)
     save_figure(fig, output_dir, "asr_r1_grouped_bars")
 
@@ -191,6 +255,136 @@ def plot_heatmap(results, output_dir, source_model):
     for spine in ax.spines.values():
         spine.set_visible(False)
     save_figure(fig, output_dir, "asr_heatmap")
+
+
+def plot_clean_baseline(clean, output_dir, dataset):
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.8), sharey=True)
+    for ax, metric, color, title in [
+        (axes[0], "TR", TR_COLOR, "Text Retrieval"),
+        (axes[1], "IR", IR_COLOR, "Image Retrieval"),
+    ]:
+        for model in MODEL_ORDER:
+            sub = clean[(clean["model"] == model) & (clean["metric"] == metric)].sort_values("k_index")
+            ax.plot(
+                sub["k_index"], sub["clean_recall"],
+                marker="o", linewidth=2.0, markersize=5,
+                label=MODEL_LABELS[model],
+            )
+        ax.set_xticks([0, 1, 2])
+        ax.set_xticklabels(K_LABELS)
+        ax.set_ylim(50, 102)
+        ax.set_xlabel("Retrieval cutoff")
+        ax.set_title(title, fontsize=12, weight="bold", color=color)
+        prettify_axis(ax)
+    axes[0].set_ylabel("Clean Recall (%)")
+    axes[1].legend(frameon=False, bbox_to_anchor=(1.02, 1), loc="upper left")
+    fig.suptitle(f"Clean Retrieval Baseline on {dataset}", fontsize=14, weight="bold", y=1.03)
+    save_figure(fig, output_dir, "clean_retrieval_baseline")
+
+
+def plot_clean_vs_retained_r1(combined, output_dir, source_model):
+    r1 = combined[combined["k"] == "R@1"].copy()
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.0), sharey=True)
+
+    for ax, metric, title in [
+        (axes[0], "TR", "Text Retrieval R@1"),
+        (axes[1], "IR", "Image Retrieval R@1"),
+    ]:
+        sub = r1[r1["metric"] == metric].set_index("model").loc[MODEL_ORDER].reset_index()
+        x = np.arange(len(sub))
+        width = 0.36
+        clean_bars = ax.bar(
+            x - width / 2, sub["clean_recall"], width,
+            color=CLEAN_COLOR, label="Clean recall", edgecolor="white",
+        )
+        retained_bars = ax.bar(
+            x + width / 2, sub["retained_clean_correct"], width,
+            color=RETAINED_COLOR, label="Retained clean-correct", edgecolor="white",
+        )
+        add_bar_labels(ax, clean_bars, dy=0.8)
+        add_bar_labels(ax, retained_bars, dy=0.8)
+        ax.set_xticks(x)
+        ax.set_xticklabels(sub["label"], rotation=20, ha="right")
+        ax.set_ylim(0, 108)
+        ax.set_title(title, fontsize=12, weight="bold")
+        prettify_axis(ax)
+    axes[0].set_ylabel("Dataset proportion (%)")
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, frameon=False, ncol=2, loc="upper center", bbox_to_anchor=(0.5, 0.96))
+    fig.suptitle(
+        f"Clean Baseline vs Correct Samples Retained After Attack ({source_model} source)",
+        fontsize=14, weight="bold", y=1.05,
+    )
+    fig.text(
+        0.5, -0.02,
+        "Retained clean-correct = clean Recall x (1 - ASR); newly corrected queries are not included.",
+        ha="center", fontsize=9, color="#52606D",
+    )
+    save_figure(fig, output_dir, "clean_vs_attack_retained_r1")
+
+
+def plot_clean_attack_dumbbell(combined, output_dir, source_model):
+    fig, axes = plt.subplots(2, 3, figsize=(15.2, 8.3), sharex=True, sharey=True)
+    y = np.arange(len(MODEL_ORDER))
+
+    for row, metric in enumerate(["TR", "IR"]):
+        for col, k_label in enumerate(K_LABELS):
+            ax = axes[row, col]
+            sub = combined[
+                (combined["metric"] == metric) & (combined["k"] == k_label)
+            ].set_index("model").loc[MODEL_ORDER]
+            clean_values = sub["clean_recall"].to_numpy()
+            retained_values = sub["retained_clean_correct"].to_numpy()
+
+            for yi, clean_value, retained_value in zip(y, clean_values, retained_values):
+                ax.plot(
+                    [retained_value, clean_value], [yi, yi],
+                    color="#BBC4CE", linewidth=3.0, solid_capstyle="round", zorder=1,
+                )
+            ax.scatter(
+                clean_values, y, s=58, color=CLEAN_COLOR, edgecolor="white",
+                linewidth=0.8, label="Clean recall", zorder=3,
+            )
+            ax.scatter(
+                retained_values, y, s=58, color=RETAINED_COLOR, edgecolor="white",
+                linewidth=0.8, label="Retained after attack", zorder=3,
+            )
+
+            for yi, value in zip(y, retained_values):
+                ax.text(value - 1.4, yi - 0.18, f"{value:.1f}", ha="right", va="center", fontsize=7.5)
+            for yi, value in zip(y, clean_values):
+                ax.text(value + 1.4, yi - 0.18, f"{value:.1f}", ha="left", va="center", fontsize=7.5)
+
+            ax.set_xlim(0, 105)
+            ax.set_xticks([0, 20, 40, 60, 80, 100])
+            ax.xaxis.grid(True, color=GRID, linewidth=0.8, alpha=0.8)
+            ax.set_axisbelow(True)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["left"].set_visible(False)
+            ax.spines["bottom"].set_color("#AAB2BD")
+            ax.tick_params(axis="both", colors="#27313F", labelsize=9)
+            ax.set_title(f"{metric} {k_label}", fontsize=11, weight="bold")
+            if col == 0:
+                ax.set_yticks(y)
+                ax.set_yticklabels([MODEL_LABELS[m] for m in MODEL_ORDER])
+            if row == 1:
+                ax.set_xlabel("Dataset proportion (%)", fontsize=9)
+
+    axes[0, 0].invert_yaxis()
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, frameon=False, ncol=2, loc="upper center", bbox_to_anchor=(0.5, 0.955))
+    fig.suptitle(
+        f"Clean Retrieval vs Correct Samples Retained After Attack ({source_model} source)",
+        fontsize=15, weight="bold", y=0.995,
+    )
+    fig.text(
+        0.5, 0.01,
+        "Retained after attack = clean Recall x (1 - ASR); values exclude newly corrected queries.",
+        ha="center", fontsize=9, color="#52606D",
+    )
+    fig.tight_layout(rect=[0.02, 0.04, 0.98, 0.91], h_pad=2.0, w_pad=1.2)
+    save_figure(fig, output_dir, "clean_vs_attack_all_k_dumbbell")
 
 
 def plot_summary_dashboard(results, output_dir, source_model):
@@ -291,9 +485,15 @@ def plot_uap_noise(uap_path, output_dir):
     save_figure(fig, output_dir, "uap_noise_visualization")
 
 
-def export_clean_table(results, output_dir):
+def export_asr_table(results, output_dir):
     table_path = Path(output_dir) / "asr_long_table.csv"
     results.to_csv(table_path, index=False)
+    print(f"Saved {table_path}")
+
+
+def export_clean_comparison(combined, output_dir):
+    table_path = Path(output_dir) / "clean_attack_comparison.csv"
+    combined.to_csv(table_path, index=False)
     print(f"Saved {table_path}")
 
 
@@ -303,14 +503,22 @@ def main():
     parser.add_argument("--uap_path", default="output_2k/ALBEF/flickr30k/uap_noise-9.pth")
     parser.add_argument("--output_dir", default="outputs/paper_figures/result_2k")
     parser.add_argument("--source_model", default="ALBEF")
+    parser.add_argument("--clean_index_dir", default="std_eval_idx")
+    parser.add_argument("--dataset", default="flickr30k", choices=sorted(DATASET_SIZES))
     args = parser.parse_args()
 
     ensure_dir(args.output_dir)
     results = read_eval_xlsx(args.result_xlsx)
-    export_clean_table(results, args.output_dir)
+    clean = read_clean_recall(args.clean_index_dir, args.dataset)
+    combined = combine_clean_and_attack(clean, results)
+    export_asr_table(results, args.output_dir)
+    export_clean_comparison(combined, args.output_dir)
     plot_asr_r1_bars(results, args.output_dir, args.source_model)
     plot_asr_curves(results, args.output_dir, args.source_model)
     plot_heatmap(results, args.output_dir, args.source_model)
+    plot_clean_baseline(clean, args.output_dir, args.dataset)
+    plot_clean_vs_retained_r1(combined, args.output_dir, args.source_model)
+    plot_clean_attack_dumbbell(combined, args.output_dir, args.source_model)
     plot_summary_dashboard(results, args.output_dir, args.source_model)
     plot_uap_noise(args.uap_path, args.output_dir)
 
