@@ -31,7 +31,7 @@ parser.add_argument('--checkpoint', default='./checkpoint', type=str)
 parser.add_argument('--original_rank_index_path', default='./std_eval_idx/')  
 parser.add_argument('--scales', type=str, default='0.5,0.75,1.25,1.5')
 parser.add_argument('--load_dir', type=str)
-parser.add_argument('--epoch', type=int, default=39)
+parser.add_argument('--epoch', type=str, default='39')
 parser.add_argument('--word_num', type=int, default=1)
 parser.add_argument('--output', type=str, default='result')
 parser.add_argument('--visualize_examples', type=int, default=6,

@@ -95,12 +95,15 @@ def train(model, ref_model, tokenizer, data_loader, target_loader, device, args)
             load_dir = os.path.join(args.load_dir, 'CLIP_CNN', config['dataset'])
         else:
             load_dir = os.path.join(args.load_dir, args.source_model, config['dataset'])
-        image_z = torch.load(os.path.join(load_dir, 'image-z-{}.pth'.format(args.start_epoch - 1)), map_location=device)
-        text_z = torch.load(os.path.join(load_dir, 'text-z-{}.pth'.format(args.start_epoch - 1)), map_location=device)
+        resume_tag = str(args.start_epoch - 1)
+        if not os.path.exists(os.path.join(load_dir, 'image-model-{}.pth'.format(resume_tag))):
+            resume_tag = 'last'
+        image_z = torch.load(os.path.join(load_dir, 'image-z-{}.pth'.format(resume_tag)), map_location=device)
+        text_z = torch.load(os.path.join(load_dir, 'text-z-{}.pth'.format(resume_tag)), map_location=device)
         image_netG.load_state_dict(
-            torch.load(os.path.join(load_dir, 'image-model-{}.pth'.format(args.start_epoch - 1)), map_location=device))
+            torch.load(os.path.join(load_dir, 'image-model-{}.pth'.format(resume_tag)), map_location=device))
         text_netG.load_state_dict(
-            torch.load(os.path.join(load_dir, 'text-model-{}.pth'.format(args.start_epoch - 1)), map_location=device))
+            torch.load(os.path.join(load_dir, 'text-model-{}.pth'.format(resume_tag)), map_location=device))
     image_netG = image_netG.to(device)
     text_netG = text_netG.to(device)
     text_z = Variable(text_z.to(device))
@@ -118,6 +121,15 @@ def train(model, ref_model, tokenizer, data_loader, target_loader, device, args)
         scales = [float(itm) for itm in args.scales.split(',')]
         print(scales)
 
+    def save_checkpoint(tag, uap_noise, uap_embedding):
+        attacker.img_attacker.save_model('{}/image-model-{}.pth'.format(save_dir, tag))
+        torch.save(image_z, '{}/image-z-{}.pth'.format(save_dir, tag))
+        torch.save(uap_noise, '{}/uap_noise-{}.pth'.format(save_dir, tag))
+        attacker.txt_attacker.save_model('{}/text-model-{}.pth'.format(save_dir, tag))
+        torch.save(text_z, '{}/text-z-{}.pth'.format(save_dir, tag))
+        torch.save(uap_embedding, '{}/uap_embedding-{}.pth'.format(save_dir, tag))
+
+    best_epoch_loss = None
     for epoch in range(args.start_epoch, args.epochs):
         image_running_loss = 0
         image_running_loss_MSE = 0
@@ -125,6 +137,8 @@ def train(model, ref_model, tokenizer, data_loader, target_loader, device, args)
         text_running_loss = 0
         text_running_loss_MSE = 0
         text_running_loss_infoNCE = 0
+        epoch_total_loss = 0
+        epoch_steps = 0
         for batch_idx, (images, texts_group, images_ids, text_ids_groups) in enumerate(tqdm(data_loader)):
             txt2img = []
             texts = []
@@ -184,12 +198,16 @@ def train(model, ref_model, tokenizer, data_loader, target_loader, device, args)
             text_running_loss += text_loss.item()
             text_running_loss_MSE += text_loss_MSE.item()
             text_running_loss_infoNCE += text_loss_infoNCE.item()
-        attacker.img_attacker.save_model('{}/image-model-{}.pth'.format(save_dir, epoch))
-        torch.save(image_z, '{}/image-z-{}.pth'.format(save_dir, epoch))
-        torch.save(uap_noise, '{}/uap_noise-{}.pth'.format(save_dir, epoch))
-        attacker.txt_attacker.save_model('{}/text-model-{}.pth'.format(save_dir, epoch))
-        torch.save(text_z, '{}/text-z-{}.pth'.format(save_dir, epoch))
-        torch.save(uap_embedding, '{}/uap_embedding-{}.pth'.format(save_dir, epoch))
+            epoch_total_loss += image_loss.item() + text_loss.item()
+            epoch_steps += 1
+
+        epoch_avg_loss = epoch_total_loss / max(epoch_steps, 1)
+        save_checkpoint('last', uap_noise, uap_embedding)
+        if best_epoch_loss is None or epoch_avg_loss < best_epoch_loss:
+            best_epoch_loss = epoch_avg_loss
+            save_checkpoint('best', uap_noise, uap_embedding)
+            print('Epoch: {} \t saved best checkpoint with avg loss: {:.5f}'.format(epoch, epoch_avg_loss))
+        print('Epoch: {} \t saved last checkpoint with avg loss: {:.5f}'.format(epoch, epoch_avg_loss))
     torch.cuda.empty_cache()
 
 
