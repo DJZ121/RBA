@@ -1,5 +1,5 @@
 CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python train.py \
-  --config configs/Retrieval_flickr_train.yaml \
+  --config configs/Retrieval_mscoco_train_2k.yaml \
   --source_model ALBEF \
   --source_ckpt /home/djz/disk8t/djz/dataset_model/model \
   --epochs 40 --batch_size 2 --lr 2e-4 \
@@ -16,16 +16,13 @@ output/ALBEF/flickr30k/
 
 
 python eval.py \
-  --config configs/Retrieval_flickr_test.yaml \
+  --config configs/Retrieval_coco_test.yaml \
   --source_model ALBEF \
   --checkpoint /home/djz/disk8t/djz/dataset_model/model \
   --load_dir output \
   --epoch 39
 
-outputs/result/ALBEF_flickr30k.xlsx
 
-
-conda activate /home/djz/disk8t/djz/envs/CPGC
 python plot_paper_figures.py \
   --result_xlsx outputs/result_2k/ALBEF_flickr30k.xlsx \
   --uap_path output_2k/ALBEF/flickr30k/uap_noise-9.pth \

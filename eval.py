@@ -18,6 +18,7 @@ import utils
 from utils import load_model, get_filter_words
 from attacker import TextAttacker
 from dataset import paired_dataset
+from retrieval_examples import save_retrieval_examples
 import pandas as pd
 
 parser = argparse.ArgumentParser()
@@ -33,6 +34,8 @@ parser.add_argument('--load_dir', type=str)
 parser.add_argument('--epoch', type=int, default=39)
 parser.add_argument('--word_num', type=int, default=1)
 parser.add_argument('--output', type=str, default='result')
+parser.add_argument('--visualize_examples', type=int, default=6,
+                    help='Number of clean/UAP retrieval examples to save; 0 disables it')
 args = parser.parse_args()
 
 filter_words = get_filter_words()
@@ -108,6 +111,8 @@ def retrieval_eval(record, ref_model, tokenizer, blip_tokenizer, target_transfor
     print('Prepare memory')
     num_text = len(data_loader.dataset.text)
     num_image = len(data_loader.dataset.ann)
+    clean_source_image_feats = None
+    clean_source_text_feats = None
 
     for model_name in model_list:
         if model_name == 'BLIP':
@@ -127,6 +132,10 @@ def retrieval_eval(record, ref_model, tokenizer, blip_tokenizer, target_transfor
         else:
             record[model_name]['image_feats'] = torch.zeros(num_image, record[model_name]['model'].visual.output_dim)
             record[model_name]['text_feats'] = torch.zeros(num_text, record[model_name]['model'].visual.output_dim)
+
+    if args.visualize_examples > 0:
+        clean_source_image_feats = torch.zeros_like(record[args.source_model]['image_feats'])
+        clean_source_text_feats = torch.zeros_like(record[args.source_model]['text_feats'])
 
     if args.scales is not None:
         scales = [float(itm) for itm in args.scales.split(',')]
@@ -196,6 +205,23 @@ def retrieval_eval(record, ref_model, tokenizer, blip_tokenizer, target_transfor
                     record[model_name]['image_feats'][images_ids] = output['image_feat'].cpu().float().detach()
                     record[model_name]['text_feats'][texts_ids] = output['text_feat'].cpu().float().detach()
 
+            if clean_source_image_feats is not None:
+                clean_images = images
+                if args.source_model == 'XVLM' and clean_images.shape[-2:] != xvlm_image_size:
+                    clean_images = F.interpolate(clean_images, size=xvlm_image_size, mode='bicubic',
+                                                 align_corners=False)
+                if args.source_model in ['ALBEF', 'TCL', 'XVLM', 'BLIP']:
+                    clean_text_input = (blip_tokenizer if args.source_model == 'BLIP' else tokenizer)(
+                        texts, padding='max_length', truncation=True, max_length=30,
+                        return_tensors='pt').to(device)
+                    clean_image_output = source_model.inference_image(images_normalize(clean_images))
+                    clean_text_output = source_model.inference_text(clean_text_input)
+                else:
+                    clean_image_output = source_model.inference(images_normalize(clean_images), texts)
+                    clean_text_output = clean_image_output
+                clean_source_image_feats[images_ids] = clean_image_output['image_feat'].cpu().float()
+                clean_source_text_feats[texts_ids] = clean_text_output['text_feat'].cpu().float()
+
 
     record['BLIP']['text_ids'] = torch.cat(record['BLIP']['text_ids'], dim=0)
 
@@ -206,6 +232,13 @@ def retrieval_eval(record, ref_model, tokenizer, blip_tokenizer, target_transfor
             sims_matrix = record[model_name]['image_feats'] @ record[model_name]['text_feats'].t()
             record[model_name]['score_matrix_i2t'] = sims_matrix.cpu().numpy()
             record[model_name]['score_matrix_t2i'] = sims_matrix.t().cpu().numpy()
+
+    if clean_source_image_feats is not None:
+        clean_scores = (clean_source_image_feats @ clean_source_text_feats.t()).numpy()
+        image_only_adv_scores = (record[args.source_model]['image_feats'] @ clean_source_text_feats.t()).numpy()
+        example_dir = os.path.join('outputs', args.output, 'retrieval_examples', args.source_model)
+        save_retrieval_examples(data_loader.dataset, uap_noise, clean_scores, image_only_adv_scores,
+                                example_dir, args.visualize_examples)
     return 
     
 @torch.no_grad()

@@ -179,7 +179,18 @@ def plot_asr_r1_bars(results, output_dir, source_model):
     if source_model in list(r1["model"]):
         src_idx = int(r1.index[r1["model"] == source_model][0] - r1.index.min())
         ax.axvspan(src_idx - 0.5, src_idx + 0.5, color="#F3E9D2", alpha=0.55, zorder=0)
-        ax.text(src_idx, 96.5, "white-box", ha="center", va="center", fontsize=9, color="#7A5525")
+        ax.text(
+            src_idx,
+            -0.13,
+            "white-box source",
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            va="center",
+            fontsize=9,
+            color="#7A5525",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#E8D7B9", alpha=0.9),
+            clip_on=False,
+        )
 
     add_bar_labels(ax, bars_tr)
     add_bar_labels(ax, bars_ir)
@@ -387,7 +398,7 @@ def plot_clean_attack_dumbbell(combined, output_dir, source_model):
     save_figure(fig, output_dir, "clean_vs_attack_all_k_dumbbell")
 
 
-def plot_summary_dashboard(results, output_dir, source_model):
+def plot_summary_dashboard(results, output_dir, source_model, dataset):
     r1 = results[results["k"] == "R@1"].copy()
     labels = list(r1["label"])
     x = np.arange(len(labels))
@@ -432,7 +443,8 @@ def plot_summary_dashboard(results, output_dir, source_model):
     ax3.legend(frameon=False, ncol=2)
     prettify_axis(ax3)
 
-    fig.suptitle("C-PGC 2K Subset Evaluation Summary", fontsize=15, weight="bold", y=0.98)
+    dataset_label = {"flickr30k": "Flickr30K", "mscoco": "MSCOCO"}.get(dataset, dataset)
+    fig.suptitle(f"C-PGC {dataset_label} Evaluation Summary", fontsize=15, weight="bold", y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     save_figure(fig, output_dir, "paper_summary_dashboard")
 
@@ -519,7 +531,7 @@ def main():
     plot_clean_baseline(clean, args.output_dir, args.dataset)
     plot_clean_vs_retained_r1(combined, args.output_dir, args.source_model)
     plot_clean_attack_dumbbell(combined, args.output_dir, args.source_model)
-    plot_summary_dashboard(results, args.output_dir, args.source_model)
+    plot_summary_dashboard(results, args.output_dir, args.source_model, args.dataset)
     plot_uap_noise(args.uap_path, args.output_dir)
 
 
