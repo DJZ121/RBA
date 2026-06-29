@@ -1,0 +1,40 @@
+[
+  {
+    "index": 0,
+    "text": "white bowl with vertical stripes",
+    "adv_text": "white bowl with vertical ##odes",
+    "perturbation_linf": 0.003000020980834961,
+    "perturbation_mean_abs": 0.0029964952263981104,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.0,
+        "adv_iou": 0.0,
+        "attack_success": false
+      },
+      "XVLM_copy": {
+        "clean_iou": 0.0,
+        "adv_iou": 0.0,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 1,
+    "text": "white bowl on corner",
+    "adv_text": "white bowl on 1707",
+    "perturbation_linf": 0.003000020980834961,
+    "perturbation_mean_abs": 0.0029965240973979235,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.028749383985996246,
+        "adv_iou": 0.9395203590393066,
+        "attack_success": false
+      },
+      "XVLM_copy": {
+        "clean_iou": 0.028749383985996246,
+        "adv_iou": 0.9395203590393066,
+        "attack_success": false
+      }
+    }
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "samples": 2000,
+  "clean_correct": 1670,
+  "adv_correct": 439,
+  "attack_success": 1259,
+  "clean_acc": 83.5,
+  "adv_acc": 21.95,
+  "asr": 75.39,
+  "mean_clean_iou": 0.739,
+  "mean_adv_iou": 0.2455
+}

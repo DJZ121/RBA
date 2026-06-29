@@ -49,3 +49,17 @@ CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python eval.py \
   --eps 12 --temperature 0.1 --alpha 0.1 \
   --instance_steps 40 \
   --output result_instance_40
+
+
+# RefCOCO+ 视觉定位 / grounding instance attack。
+# 需要 XVLM RefCOCO bbox checkpoint：
+# /home/djz/disk8t/djz/dataset_model/model/XVLM/refcoco_bbox/checkpoint_best.pth
+CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python eval_refcoco_plus_instance_attack.py \
+  --config configs/CPGC_refcoco_plus_smoke.yaml \
+  --split val \
+  --checkpoint /home/djz/disk8t/djz/dataset_model/model/XVLM/refcoco_bbox/checkpoint_best.pth \
+  --batch_size 2 --target_batch_size 2 \
+  --eps 12 --alpha 0.1 \
+  --instance_steps 40 \
+  --visualize_examples 6 \
+  --output result_refcoco_plus_instance_40

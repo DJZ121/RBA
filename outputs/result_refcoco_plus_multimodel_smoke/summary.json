@@ -1,0 +1,14 @@
+[
+  {
+    "samples": 4,
+    "clean_correct": 2,
+    "adv_correct": 3,
+    "attack_success": 0,
+    "clean_acc": 50.0,
+    "adv_acc": 75.0,
+    "asr": 0.0,
+    "mean_clean_iou": 0.4744,
+    "mean_adv_iou": 0.6659,
+    "model": "XVLM"
+  }
+]

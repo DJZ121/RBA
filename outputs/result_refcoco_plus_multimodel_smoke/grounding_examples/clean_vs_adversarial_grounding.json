@@ -1,0 +1,58 @@
+[
+  {
+    "index": 0,
+    "text": "white bowl with vertical stripes",
+    "adv_text": "white bowl with vertical ##odes",
+    "perturbation_linf": 0.003000020980834961,
+    "perturbation_mean_abs": 0.0029948968440294266,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.0,
+        "adv_iou": 0.0,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 1,
+    "text": "white bowl on corner",
+    "adv_text": "white bowl on ##odes",
+    "perturbation_linf": 0.003000020980834961,
+    "perturbation_mean_abs": 0.0029948754236102104,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.028749248012900352,
+        "adv_iou": 0.8678923845291138,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 2,
+    "text": "white bowl next to rice",
+    "adv_text": "white bowl next to 1707",
+    "perturbation_linf": 0.003000020980834961,
+    "perturbation_mean_abs": 0.0029943203553557396,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.9170849323272705,
+        "adv_iou": 0.8652172088623047,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 3,
+    "text": "bowl of carrots",
+    "adv_text": "bowl of 1707",
+    "perturbation_linf": 0.003000020980834961,
+    "perturbation_mean_abs": 0.002996823750436306,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.9519122838973999,
+        "adv_iou": 0.9304020404815674,
+        "attack_success": false
+      }
+    }
+  }
+]

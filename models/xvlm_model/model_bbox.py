@@ -1,4 +1,7 @@
-from models import XVLMBase, load_pretrained
+try:
+    from models import XVLMBase, load_pretrained
+except ImportError:
+    from models.xvlm_model import XVLMBase, load_pretrained
 
 
 class XVLM(XVLMBase):
@@ -28,4 +31,3 @@ class XVLM(XVLMBase):
         loss_bbox, loss_giou = self.get_bbox_loss(output_coord, target_bbox)
 
         return output_coord, loss_bbox, loss_giou
-
