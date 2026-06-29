@@ -36,3 +36,16 @@ python plot_paper_figures.py \
   --uap_path output/ALBEF/mscoco/uap_noise-best.pth \
   --output_dir outputs/paper_figures/result_mscoco_2k_best \
   --source_model ALBEF
+
+
+# 针对每张图优化的主线入口：不需要先运行 train.py。
+# --instance_steps 40 对应之前通用 UAP 的 40 轮对照设置。
+CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python eval.py \
+  --attack_mode instance \
+  --config configs/Retrieval_flickr_test.yaml \
+  --source_model ALBEF \
+  --checkpoint /home/djz/disk8t/djz/dataset_model/model \
+  --batch_size 2 --target_batch_size 2 \
+  --eps 12 --temperature 0.1 --alpha 0.1 \
+  --instance_steps 40 \
+  --output result_instance_40

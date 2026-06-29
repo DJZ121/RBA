@@ -161,7 +161,7 @@ def add_bar_labels(ax, bars, fmt="{:.1f}", dy=1.2):
         )
 
 
-def plot_asr_r1_bars(results, output_dir, source_model):
+def plot_asr_r1_bars(results, output_dir, source_model, attack_name):
     r1 = results[results["k"] == "R@1"].copy()
     x = np.arange(len(r1))
     width = 0.36
@@ -198,13 +198,13 @@ def plot_asr_r1_bars(results, output_dir, source_model):
     ax.set_xticklabels(r1["label"], fontsize=10)
     ax.set_ylabel("ASR (%)", fontsize=11)
     ax.set_ylim(0, 106)
-    ax.set_title(f"Universal Attack Success Rate at R@1 ({source_model} source)", fontsize=13, weight="bold")
+    ax.set_title(f"{attack_name} Success Rate at R@1 ({source_model} source)", fontsize=13, weight="bold")
     ax.legend(frameon=False, ncol=2, loc="upper right")
     prettify_axis(ax)
     save_figure(fig, output_dir, "asr_r1_grouped_bars")
 
 
-def plot_asr_curves(results, output_dir, source_model):
+def plot_asr_curves(results, output_dir, source_model, attack_name):
     fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.7), sharey=True)
     for ax, metric, title, color in [
         (axes[0], "TR", "Text Retrieval Attack", TR_COLOR),
@@ -230,11 +230,12 @@ def plot_asr_curves(results, output_dir, source_model):
         prettify_axis(ax)
     axes[0].set_ylabel("ASR (%)", fontsize=11)
     axes[1].legend(frameon=False, bbox_to_anchor=(1.02, 1), loc="upper left")
-    fig.suptitle(f"ASR Across Retrieval Cutoffs ({source_model} source)", fontsize=14, weight="bold", y=1.03)
+    fig.suptitle(f"{attack_name} ASR Across Retrieval Cutoffs ({source_model} source)",
+                 fontsize=14, weight="bold", y=1.03)
     save_figure(fig, output_dir, "asr_at_k_curves")
 
 
-def plot_heatmap(results, output_dir, source_model):
+def plot_heatmap(results, output_dir, source_model, attack_name):
     matrix = []
     row_labels = []
     for metric, prefix in [("TR", "TR"), ("IR", "IR")]:
@@ -260,7 +261,8 @@ def plot_heatmap(results, output_dir, source_model):
     ax.set_xticklabels(cols, rotation=20, ha="right")
     ax.set_yticks(np.arange(len(row_labels)))
     ax.set_yticklabels(row_labels)
-    ax.set_title(f"ASR Heatmap Across Victim Models ({source_model} source)", fontsize=13, weight="bold")
+    ax.set_title(f"{attack_name} ASR Heatmap Across Victim Models ({source_model} source)",
+                 fontsize=13, weight="bold")
     cbar = fig.colorbar(im, ax=ax, fraction=0.035, pad=0.03)
     cbar.set_label("ASR (%)")
     for spine in ax.spines.values():
@@ -293,7 +295,7 @@ def plot_clean_baseline(clean, output_dir, dataset):
     save_figure(fig, output_dir, "clean_retrieval_baseline")
 
 
-def plot_clean_vs_retained_r1(combined, output_dir, source_model):
+def plot_clean_vs_retained_r1(combined, output_dir, source_model, attack_name):
     r1 = combined[combined["k"] == "R@1"].copy()
     fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.0), sharey=True)
 
@@ -323,7 +325,7 @@ def plot_clean_vs_retained_r1(combined, output_dir, source_model):
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, frameon=False, ncol=2, loc="upper center", bbox_to_anchor=(0.5, 0.96))
     fig.suptitle(
-        f"Clean Baseline vs Correct Samples Retained After Attack ({source_model} source)",
+        f"Clean Baseline vs Correct Samples Retained After {attack_name} ({source_model} source)",
         fontsize=14, weight="bold", y=1.05,
     )
     fig.text(
@@ -334,7 +336,7 @@ def plot_clean_vs_retained_r1(combined, output_dir, source_model):
     save_figure(fig, output_dir, "clean_vs_attack_retained_r1")
 
 
-def plot_clean_attack_dumbbell(combined, output_dir, source_model):
+def plot_clean_attack_dumbbell(combined, output_dir, source_model, attack_name):
     fig, axes = plt.subplots(2, 3, figsize=(15.2, 8.3), sharex=True, sharey=True)
     y = np.arange(len(MODEL_ORDER))
 
@@ -386,7 +388,7 @@ def plot_clean_attack_dumbbell(combined, output_dir, source_model):
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, frameon=False, ncol=2, loc="upper center", bbox_to_anchor=(0.5, 0.955))
     fig.suptitle(
-        f"Clean Retrieval vs Correct Samples Retained After Attack ({source_model} source)",
+        f"Clean Retrieval vs Correct Samples Retained After {attack_name} ({source_model} source)",
         fontsize=15, weight="bold", y=0.995,
     )
     fig.text(
@@ -398,7 +400,7 @@ def plot_clean_attack_dumbbell(combined, output_dir, source_model):
     save_figure(fig, output_dir, "clean_vs_attack_all_k_dumbbell")
 
 
-def plot_summary_dashboard(results, output_dir, source_model, dataset):
+def plot_summary_dashboard(results, output_dir, source_model, dataset, attack_name):
     r1 = results[results["k"] == "R@1"].copy()
     labels = list(r1["label"])
     x = np.arange(len(labels))
@@ -444,7 +446,7 @@ def plot_summary_dashboard(results, output_dir, source_model, dataset):
     prettify_axis(ax3)
 
     dataset_label = {"flickr30k": "Flickr30K", "mscoco": "MSCOCO"}.get(dataset, dataset)
-    fig.suptitle(f"C-PGC {dataset_label} Evaluation Summary", fontsize=15, weight="bold", y=0.98)
+    fig.suptitle(f"C-PGC {dataset_label} {attack_name} Summary", fontsize=15, weight="bold", y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     save_figure(fig, output_dir, "paper_summary_dashboard")
 
@@ -512,11 +514,12 @@ def export_clean_comparison(combined, output_dir):
 def main():
     parser = argparse.ArgumentParser(description="Create paper-style figures for C-PGC evaluation results.")
     parser.add_argument("--result_xlsx", default="outputs/result_2k/ALBEF_flickr30k.xlsx")
-    parser.add_argument("--uap_path", default="output_2k/ALBEF/flickr30k/uap_noise-9.pth")
+    parser.add_argument("--uap_path", default="")
     parser.add_argument("--output_dir", default="outputs/paper_figures/result_2k")
     parser.add_argument("--source_model", default="ALBEF")
     parser.add_argument("--clean_index_dir", default="std_eval_idx")
     parser.add_argument("--dataset", default="flickr30k", choices=sorted(DATASET_SIZES))
+    parser.add_argument("--attack_name", default="Universal Attack")
     args = parser.parse_args()
 
     ensure_dir(args.output_dir)
@@ -525,13 +528,13 @@ def main():
     combined = combine_clean_and_attack(clean, results)
     export_asr_table(results, args.output_dir)
     export_clean_comparison(combined, args.output_dir)
-    plot_asr_r1_bars(results, args.output_dir, args.source_model)
-    plot_asr_curves(results, args.output_dir, args.source_model)
-    plot_heatmap(results, args.output_dir, args.source_model)
+    plot_asr_r1_bars(results, args.output_dir, args.source_model, args.attack_name)
+    plot_asr_curves(results, args.output_dir, args.source_model, args.attack_name)
+    plot_heatmap(results, args.output_dir, args.source_model, args.attack_name)
     plot_clean_baseline(clean, args.output_dir, args.dataset)
-    plot_clean_vs_retained_r1(combined, args.output_dir, args.source_model)
-    plot_clean_attack_dumbbell(combined, args.output_dir, args.source_model)
-    plot_summary_dashboard(results, args.output_dir, args.source_model, args.dataset)
+    plot_clean_vs_retained_r1(combined, args.output_dir, args.source_model, args.attack_name)
+    plot_clean_attack_dumbbell(combined, args.output_dir, args.source_model, args.attack_name)
+    plot_summary_dashboard(results, args.output_dir, args.source_model, args.dataset, args.attack_name)
     plot_uap_noise(args.uap_path, args.output_dir)
 
 

@@ -37,7 +37,15 @@ parser.add_argument('--start_epoch', type=int, default=0)
 parser.add_argument('--load_dir', type=str)
 parser.add_argument('--temperature', type=float, default=0.1)
 parser.add_argument('--alpha', type=float, default=0.1)
+parser.add_argument('--attack_mode', choices=['universal', 'instance'], default='universal',
+                    help='universal trains a reusable UAP; instance is optimized during eval.py and does not pretrain')
 args = parser.parse_args()
+
+if args.attack_mode == 'instance':
+    raise SystemExit(
+        'Instance attack does not train a reusable universal patch. '
+        'Run eval.py with --attack_mode instance --instance_steps <N> instead.'
+    )
 
 device = torch.device('cuda')
 config = yaml.load(open(args.config, 'r'), Loader=yaml.Loader)

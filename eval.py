@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys
 import ruamel.yaml as yaml
 import numpy as np
 import random
@@ -34,9 +35,43 @@ parser.add_argument('--load_dir', type=str)
 parser.add_argument('--epoch', type=str, default='39')
 parser.add_argument('--word_num', type=int, default=1)
 parser.add_argument('--output', type=str, default='result')
+parser.add_argument('--attack_mode', choices=['universal', 'instance'], default='universal',
+                    help='universal loads a trained UAP; instance optimizes a separate perturbation per evaluation batch')
+parser.add_argument('--target_batch_size', default=2, type=int)
+parser.add_argument('--eps', type=int, default=12)
+parser.add_argument('--temperature', type=float, default=0.1)
+parser.add_argument('--alpha', type=float, default=0.1)
+parser.add_argument('--instance_steps', type=int, default=40)
+parser.add_argument('--instance_image_lr', type=float, default=0.003)
+parser.add_argument('--instance_text_lr', type=float, default=0.01)
 parser.add_argument('--visualize_examples', type=int, default=6,
                     help='Number of clean/UAP retrieval examples to save; 0 disables it')
 args = parser.parse_args()
+
+if args.attack_mode == 'instance':
+    instance_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'eval_instance_attack.py')
+    cmd = [
+        sys.executable, instance_script,
+        '--config', args.config,
+        '--seed', str(args.seed),
+        '--batch_size', str(args.batch_size),
+        '--target_batch_size', str(args.target_batch_size),
+        '--text_encoder', args.text_encoder,
+        '--source_model', args.source_model,
+        '--checkpoint', args.checkpoint,
+        '--original_rank_index_path', args.original_rank_index_path,
+        '--scales', args.scales,
+        '--eps', str(args.eps),
+        '--word_num', str(args.word_num),
+        '--temperature', str(args.temperature),
+        '--alpha', str(args.alpha),
+        '--instance_steps', str(args.instance_steps),
+        '--instance_image_lr', str(args.instance_image_lr),
+        '--instance_text_lr', str(args.instance_text_lr),
+        '--output', args.output,
+        '--visualize_examples', str(args.visualize_examples),
+    ]
+    os.execv(sys.executable, cmd)
 
 filter_words = get_filter_words()
 
