@@ -1,65 +1,63 @@
-CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python train.py \
-  --config configs/Retrieval_mscoco_train_2k.yaml \
-  --source_model ALBEF \
-  --source_ckpt /home/djz/disk8t/djz/dataset_model/model \
-  --epochs 40 --batch_size 2 --lr 2e-4 \
-  --eps 12 --temperature 0.1 --alpha 0.1 \
-  --save_dir output
-
-# 现在 train.py 只保存 best 和 last，不再每轮保存一份。
-# MSCOCO 训练输出目录：
-# output/ALBEF/mscoco/
-# ├── image-model-best.pth      # 损失最优轮次的图像生成器权重
-# ├── image-model-last.pth      # 最后一轮图像生成器权重
-# ├── image-z-best.pth
-# ├── image-z-last.pth
-# ├── text-model-best.pth       # 损失最优轮次的文本生成器权重
-# ├── text-model-last.pth       # 最后一轮文本生成器权重
-# ├── text-z-best.pth
-# ├── text-z-last.pth
-# ├── uap_noise-best.pth        # 损失最优轮次的图像 UAP
-# ├── uap_noise-last.pth        # 最后一轮图像 UAP
-# ├── uap_embedding-best.pth    # 损失最优轮次的文本 UAP
-# └── uap_embedding-last.pth    # 最后一轮文本 UAP
-
-# 推荐先评估 best；如果想看最后一轮，把 --epoch best 改成 --epoch last。
-CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python eval.py \
-  --config configs/Retrieval_coco_test.yaml \
-  --source_model ALBEF \
-  --checkpoint /home/djz/disk8t/djz/dataset_model/model \
-  --load_dir output \
-  --epoch best \
-  --output result_mscoco_2k_best
-
-python plot_paper_figures.py \
-  --result_xlsx outputs/result_mscoco_2k_best/ALBEF_mscoco.xlsx \
-  --uap_path output/ALBEF/mscoco/uap_noise-best.pth \
-  --output_dir outputs/paper_figures/result_mscoco_2k_best \
-  --source_model ALBEF
-
-
-# 针对每张图优化的主线入口：不需要先运行 train.py。
-# --instance_steps 40 对应之前通用 UAP 的 40 轮对照设置。
-CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python eval.py \
-  --attack_mode instance \
+# Retrieval targeted attack.
+CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python tasks/retrieval/targeted_attack.py \
   --config configs/Retrieval_flickr_test.yaml \
   --source_model ALBEF \
   --checkpoint /home/djz/disk8t/djz/dataset_model/model \
   --batch_size 2 --target_batch_size 2 \
   --eps 12 --temperature 0.1 --alpha 0.1 \
   --instance_steps 40 \
+  --visualize_examples 8 \
   --output result_instance_40
 
 
-# RefCOCO+ 视觉定位 / grounding instance attack。
-# 需要 XVLM RefCOCO bbox checkpoint：
+# Retrieval paper figures from an targeted-attack result table.
+python plot_paper_figures.py \
+  --result_xlsx outputs/result_instance_40/ALBEF_flickr30k.xlsx \
+  --output_dir outputs/paper_figures/result_instance_40 \
+  --source_model ALBEF \
+  --dataset flickr30k \
+  --attack_name "Targeted Attack"
+
+
+# RefCOCO+ visual grounding targeted attack.
+# Correct XVLM RefCOCO bbox checkpoint:
 # /home/djz/disk8t/djz/dataset_model/model/XVLM/refcoco_bbox/checkpoint_best.pth
-CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python eval_refcoco_plus_instance_attack.py \
+CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python tasks/refcoco_plus/targeted_grounding_attack.py \
   --config configs/CPGC_refcoco_plus_smoke.yaml \
   --split val \
   --checkpoint /home/djz/disk8t/djz/dataset_model/model/XVLM/refcoco_bbox/checkpoint_best.pth \
+  --eval_models XVLM,ALBEF-Grounding \
+  --text_encoder /home/djz/.cache/huggingface/hub/models--bert-base-uncased/snapshots/86b5e0934494bd15c9632b12f734a8a67f723594 \
   --batch_size 2 --target_batch_size 2 \
   --eps 12 --alpha 0.1 \
   --instance_steps 40 \
-  --visualize_examples 6 \
-  --output result_refcoco_plus_instance_40
+  --max_samples 2000 \
+  --visualize_examples 8 \
+  --output result_refcoco_plus_instance_40_2k_multimodel
+
+# Full planned grounding transfer set:
+# XVLM,ALBEF-Grounding,MDETR,TransVG
+# Current local status:
+# - ALBEF-Grounding uses the official RefCOCO+ grounding checkpoint:
+#   /home/djz/disk8t/djz/dataset_model/model/ALBEF/refcoco_plus_grounding.pth
+# - MDETR has the local official RefCOCO+ EB3 checkpoint, but still needs a CUDA1 smoke recheck before being added by default:
+#   /home/djz/disk8t/djz/dataset_model/model/MDETR/refcoco_plus_EB3_checkpoint.pth
+# - TransVG still needs the official RefCOCO+ checkpoint at /home/djz/disk8t/djz/dataset_model/model/TransVG/refcoco_plus_r50.pth
+
+
+# VQAv2 visual question answering targeted attack.
+# Correct XVLM VQA checkpoint:
+# /home/djz/disk8t/djz/dataset_model/model/XVLM/vqa/model_state_epoch_9.th
+CUDA_VISIBLE_DEVICES=1 TORCH_CUDNN_V8_API_DISABLED=1 python tasks/vqa/targeted_vqa_attack.py \
+  --config configs/CPGC_vqav2_smoke.yaml \
+  --annotation_file /home/djz/disk8t/djz/dataset_model/data/cpgc_downstream_2k/vqav2_val_2k.json \
+  --answer_list /home/djz/disk8t/djz/dataset_model/data/albef_downstream/answer_list.json \
+  --image_root /home/djz/disk8t/djz/dataset_model/data/mscoco/images \
+  --checkpoint /home/djz/disk8t/djz/dataset_model/model/XVLM/vqa/model_state_epoch_9.th \
+  --eval_models XVLM,BLIP \
+  --text_encoder /home/djz/.cache/huggingface/hub/models--bert-base-uncased/snapshots/86b5e0934494bd15c9632b12f734a8a67f723594 \
+  --batch_size 1 --target_batch_size 1 \
+  --eps 12 --alpha 0.1 \
+  --instance_steps 40 \
+  --visualize_examples 8 \
+  --output result_vqav2_instance_40_2k

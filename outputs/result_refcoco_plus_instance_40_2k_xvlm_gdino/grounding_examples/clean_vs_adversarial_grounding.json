@@ -1,0 +1,154 @@
+[
+  {
+    "index": 2,
+    "text": "white bowl next to rice",
+    "adv_text": "white bowl next to rice",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.022357428446412086,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.9170849323272705,
+        "adv_iou": 0.0,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.0,
+        "adv_iou": 0.0,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 3,
+    "text": "bowl of carrots",
+    "adv_text": "bowl of carrots",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.023724094033241272,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.9519122838973999,
+        "adv_iou": 0.4742411673069,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.9672595262527466,
+        "adv_iou": 0.9734181761741638,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 9,
+    "text": "adult",
+    "adv_text": "adult",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.019420521333813667,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.9625441431999207,
+        "adv_iou": 0.34766700863838196,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.9621861577033997,
+        "adv_iou": 0.9646655321121216,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 10,
+    "text": "older lady",
+    "adv_text": "older lady",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.01934630423784256,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.9654532670974731,
+        "adv_iou": 0.3467472791671753,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.9628065824508667,
+        "adv_iou": 0.9655268788337708,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 11,
+    "text": "woman",
+    "adv_text": "woman",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.01891069859266281,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.965796172618866,
+        "adv_iou": 0.34673166275024414,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.016289152204990387,
+        "adv_iou": 0.9636275172233582,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 12,
+    "text": "woman sitting in chair",
+    "adv_text": "woman sitting in chair",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.02201239950954914,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.8995575904846191,
+        "adv_iou": 0.0,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.9394868612289429,
+        "adv_iou": 0.9483786225318909,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 13,
+    "text": "so sorry tiredlady in white pants",
+    "adv_text": "so sorry tiredlady in white pants",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.022554364055395126,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.8868380188941956,
+        "adv_iou": 0.0,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.3921760618686676,
+        "adv_iou": 0.3116548955440521,
+        "attack_success": false
+      }
+    }
+  },
+  {
+    "index": 14,
+    "text": "adult in chair",
+    "adv_text": "adult in chair",
+    "perturbation_linf": 0.04705885052680969,
+    "perturbation_mean_abs": 0.020853793248534203,
+    "models": {
+      "XVLM": {
+        "clean_iou": 0.8896524310112,
+        "adv_iou": 0.10979759693145752,
+        "attack_success": true
+      },
+      "GroundingDINO": {
+        "clean_iou": 0.9367004036903381,
+        "adv_iou": 0.9362490773200989,
+        "attack_success": false
+      }
+    }
+  }
+]

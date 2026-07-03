@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 from pathlib import Path
 
@@ -8,7 +9,6 @@ os.environ.setdefault("MPLCONFIGDIR", _mpl_cache)
 
 import numpy as np
 import pandas as pd
-import torch
 
 import matplotlib
 matplotlib.use("Agg")
@@ -92,11 +92,22 @@ def read_clean_recall(index_dir, dataset):
         raise ValueError(f"Unsupported dataset for clean baseline sizes: {dataset}")
 
     rows = []
-    index_dir = Path(index_dir) / dataset
+    root_dir = Path(index_dir)
+    meta_path = root_dir / "metadata.json"
+    if meta_path.exists():
+        with open(meta_path, "r", encoding="utf-8") as handle:
+            meta = json.load(handle)
+        dataset_sizes = {
+            "TR": int(meta["num_image"]),
+            "IR": int(meta["num_text"]),
+        }
+    else:
+        dataset_sizes = DATASET_SIZES[dataset]
+    index_dir = root_dir / dataset
     for model in MODEL_ORDER:
         std_name = STD_MODEL_NAMES[model]
         for metric, prefix in [("TR", "tr"), ("IR", "ir")]:
-            denominator = DATASET_SIZES[dataset][metric]
+            denominator = dataset_sizes[metric]
             for i, k in enumerate([1, 5, 10]):
                 path = index_dir / f"{std_name}_{prefix}{k}_rank_index.npy"
                 if not path.exists():
@@ -451,54 +462,6 @@ def plot_summary_dashboard(results, output_dir, source_model, dataset, attack_na
     save_figure(fig, output_dir, "paper_summary_dashboard")
 
 
-def plot_uap_noise(uap_path, output_dir):
-    if not uap_path or not os.path.exists(uap_path):
-        print(f"Skip UAP visualization, missing: {uap_path}")
-        return
-
-    noise = torch.load(uap_path, map_location="cpu")
-    if isinstance(noise, dict):
-        print(f"Skip UAP visualization, expected tensor but got dict: {uap_path}")
-        return
-    noise = noise.detach().float().cpu()
-    if noise.ndim == 4:
-        noise = noise[0]
-    if noise.ndim != 3:
-        print(f"Skip UAP visualization, unexpected shape {tuple(noise.shape)}")
-        return
-
-    arr = noise.numpy()
-    chw = arr
-    hwc = np.transpose(chw, (1, 2, 0))
-    vmax = float(np.max(np.abs(hwc))) if np.max(np.abs(hwc)) > 0 else 1.0
-    vis = np.clip(hwc / (2 * vmax) + 0.5, 0, 1)
-
-    fig = plt.figure(figsize=(11.2, 4.6))
-    gs = gridspec.GridSpec(1, 2, width_ratios=[1.0, 1.15])
-    ax_img = fig.add_subplot(gs[0, 0])
-    ax_img.imshow(vis)
-    ax_img.set_title("Universal Image Perturbation", fontsize=12, weight="bold")
-    ax_img.axis("off")
-    ax_img.text(
-        0.02, 0.97, f"range: [{arr.min():.4f}, {arr.max():.4f}]",
-        transform=ax_img.transAxes, ha="left", va="top", fontsize=9,
-        bbox=dict(facecolor="white", alpha=0.78, edgecolor="none", pad=3),
-    )
-
-    ax_hist = fig.add_subplot(gs[0, 1])
-    channel_names = ["R", "G", "B"]
-    channel_colors = ["#C84C31", "#2F9C95", "#3568A8"]
-    for c, name, color in zip(range(3), channel_names, channel_colors):
-        ax_hist.hist(chw[c].reshape(-1), bins=70, density=True, alpha=0.55, color=color, label=name)
-    ax_hist.set_title("Perturbation Value Distribution", fontsize=12, weight="bold")
-    ax_hist.set_xlabel("pixel perturbation")
-    ax_hist.set_ylabel("density")
-    ax_hist.legend(frameon=False, ncol=3)
-    prettify_axis(ax_hist)
-    fig.tight_layout()
-    save_figure(fig, output_dir, "uap_noise_visualization")
-
-
 def export_asr_table(results, output_dir):
     table_path = Path(output_dir) / "asr_long_table.csv"
     results.to_csv(table_path, index=False)
@@ -514,12 +477,11 @@ def export_clean_comparison(combined, output_dir):
 def main():
     parser = argparse.ArgumentParser(description="Create paper-style figures for C-PGC evaluation results.")
     parser.add_argument("--result_xlsx", default="outputs/result_2k/ALBEF_flickr30k.xlsx")
-    parser.add_argument("--uap_path", default="")
     parser.add_argument("--output_dir", default="outputs/paper_figures/result_2k")
     parser.add_argument("--source_model", default="ALBEF")
     parser.add_argument("--clean_index_dir", default="std_eval_idx")
     parser.add_argument("--dataset", default="flickr30k", choices=sorted(DATASET_SIZES))
-    parser.add_argument("--attack_name", default="Universal Attack")
+    parser.add_argument("--attack_name", default="Targeted Attack")
     args = parser.parse_args()
 
     ensure_dir(args.output_dir)
@@ -535,7 +497,6 @@ def main():
     plot_clean_vs_retained_r1(combined, args.output_dir, args.source_model, args.attack_name)
     plot_clean_attack_dumbbell(combined, args.output_dir, args.source_model, args.attack_name)
     plot_summary_dashboard(results, args.output_dir, args.source_model, args.dataset, args.attack_name)
-    plot_uap_noise(args.uap_path, args.output_dir)
 
 
 if __name__ == "__main__":

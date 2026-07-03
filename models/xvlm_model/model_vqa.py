@@ -1,9 +1,16 @@
 import copy
 
 from models.xbert import BertLMHeadModel
-from models.xroberta import RobertaForCausalLM
 
-from models import XVLMBase, load_pretrained
+try:
+    from models.xroberta import RobertaForCausalLM
+except ModuleNotFoundError:
+    from models.xvlm_model.xroberta import RobertaForCausalLM
+
+try:
+    from models import XVLMBase, load_pretrained
+except ImportError:
+    from models.xvlm_model import XVLMBase, load_pretrained
 
 import torch
 from torch import nn
