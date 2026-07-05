@@ -37,6 +37,8 @@ parser.add_argument('--seed', default=42, type=int)
 parser.add_argument('--batch_size', default=2, type=int)
 parser.add_argument('--target_batch_size', default=2, type=int)
 parser.add_argument('--text_encoder', default='bert-base-uncased', type=str)
+parser.add_argument('--semantic_encoder', default=None, type=str,
+                    help='Optional local encoder for sentence-level semantic preservation during text attack.')
 parser.add_argument('--source_model', default='ALBEF', type=str)
 parser.add_argument('--checkpoint', default='./checkpoint', type=str)
 parser.add_argument('--original_rank_index_path', default='./std_eval_idx/')
@@ -52,6 +54,10 @@ parser.add_argument('--output', type=str, default='result_instance')
 parser.add_argument('--visualize_examples', type=int, default=6)
 parser.add_argument('--rank_index_mode', choices=['std', 'current'], default='std',
                     help='std uses precomputed std_eval_idx; current builds clean rank indices for this annotation file.')
+parser.add_argument('--sentence_semantic_threshold', type=float, default=0.92,
+                    help='Minimum sentence-level semantic cosine for candidate word replacement.')
+parser.add_argument('--sentence_semantic_weight', type=float, default=1.5,
+                    help='Candidate ranking weight for sentence-level semantic preservation.')
 args = parser.parse_args()
 
 filter_words = get_filter_words()
@@ -102,9 +108,9 @@ def image_loss_func(adv_imgs_embeds, imgs_embeds, txts_embeds, txt2img, target_t
 def text_loss_func(adv_txt_embeds, img_embeds, txt2img, target_img_embeds, temperature):
     device = adv_txt_embeds.device
     target_it_sim_matrix = torch.exp((adv_txt_embeds @ target_img_embeds.T) / temperature)
+    target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
     similarity = adv_txt_embeds @ target_img_embeds.T
     index = torch.min(similarity, dim=-1).indices
-    target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
     for i in range(target_it_labels.size(0)):
         target_it_labels[i][index[i]] = 1
 
@@ -482,7 +488,10 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
     min_norm, _ = torch.min(norms, dim=0)
     text_helper = TextAttacker(ref_model, tokenizer, model_name=args.source_model, device=device,
                                temperature=args.temperature, alpha=args.alpha,
-                               min_norm=min_norm, max_norm=max_norm, number_perturbation=args.word_num)
+                               min_norm=min_norm, max_norm=max_norm, number_perturbation=args.word_num,
+                               semantic_encoder=args.semantic_encoder or args.text_encoder,
+                               sentence_semantic_threshold=args.sentence_semantic_threshold,
+                               sentence_semantic_weight=args.sentence_semantic_weight)
 
     def get_xvlm_image_size():
         patch_embed = getattr(record['XVLM']['model'].vision_encoder, 'patch_embed', None)

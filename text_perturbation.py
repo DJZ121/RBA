@@ -9,6 +9,7 @@ from utils import get_filter_words
 filter_words = get_filter_words()
 _SAFE_WORD = re.compile(r"^[a-z][a-z-]*[a-z]$")
 _EMBEDDING_CACHE = {}
+_SEMANTIC_ENCODER_CACHE = {}
 _WORDNET = None
 _WORDNET_READY = None
 
@@ -17,7 +18,9 @@ class TextAttacker():
     def __init__(self, ref_net, tokenizer, netG=None, z=None, model_name=None, device='cuda',temperature=0.1,
                 alpha=None, min_norm=None, max_norm=None, adv_words=None, lr=2e-4, cls=False,max_length=30, 
                 number_perturbation=1, topk=10, threshold_pred_score=0.3, batch_size=32,
-                semantic_threshold=0.97, word_similarity_threshold=0.45):
+                semantic_threshold=0.97, word_similarity_threshold=0.45,
+                semantic_encoder=None, sentence_semantic_threshold=0.92,
+                sentence_semantic_weight=1.5):
         self.ref_net = ref_net
         self.tokenizer = tokenizer
         self.max_length = max_length
@@ -35,6 +38,9 @@ class TextAttacker():
         self.max_norm = max_norm
         self.semantic_threshold = semantic_threshold
         self.word_similarity_threshold = word_similarity_threshold
+        self.semantic_encoder = semantic_encoder
+        self.sentence_semantic_threshold = sentence_semantic_threshold
+        self.sentence_semantic_weight = sentence_semantic_weight
 
     def get_adv_text(self, net, texts):
         device = self.ref_net.device
@@ -107,6 +113,37 @@ class TextAttacker():
             return output['text_feat'][:, 0, :]
         return output['text_feat'].flatten(1)
 
+    def _load_semantic_encoder(self, device):
+        if not self.semantic_encoder:
+            return None
+        cache_key = (str(self.semantic_encoder), str(device))
+        if cache_key in _SEMANTIC_ENCODER_CACHE:
+            return _SEMANTIC_ENCODER_CACHE[cache_key]
+        try:
+            from transformers import AutoModel, AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(self.semantic_encoder, local_files_only=True)
+            model = AutoModel.from_pretrained(self.semantic_encoder, local_files_only=True).to(device)
+            model.eval()
+            for parameter in model.parameters():
+                parameter.requires_grad = False
+            _SEMANTIC_ENCODER_CACHE[cache_key] = (tokenizer, model)
+            return _SEMANTIC_ENCODER_CACHE[cache_key]
+        except Exception:
+            _SEMANTIC_ENCODER_CACHE[cache_key] = None
+            return None
+
+    def _sentence_semantic_feature(self, texts, device):
+        encoder = self._load_semantic_encoder(device)
+        if encoder is None:
+            return None
+        tokenizer, model = encoder
+        inputs = tokenizer(texts, padding=True, truncation=True, max_length=64, return_tensors='pt').to(device)
+        outputs = model(**inputs)
+        token_embeddings = outputs.last_hidden_state
+        attention_mask = inputs['attention_mask'].unsqueeze(-1).float()
+        pooled = (token_embeddings * attention_mask).sum(dim=1) / attention_mask.sum(dim=1).clamp_min(1.0)
+        return F.normalize(pooled, dim=-1)
+
     def _select_safe_replacement(self, net, words, word_index, candidates, origin_embed, device):
         original_word = words[word_index]
         synonym_set = self._synonym_set(original_word)
@@ -127,6 +164,7 @@ class TextAttacker():
 
         trial_texts = []
         trial_meta = []
+        original_text = ' '.join(words)
         for candidate, rank, word_similarity in valid_candidates:
             replaced = copy.deepcopy(words)
             replaced[word_index] = candidate
@@ -140,16 +178,32 @@ class TextAttacker():
                 origin_embed.unsqueeze(0).expand_as(trial_embeds),
                 dim=-1,
             )
+            sentence_features = self._sentence_semantic_feature([original_text] + trial_texts, device)
+            if sentence_features is None:
+                sentence_semantic_scores = None
+            else:
+                sentence_semantic_scores = F.cosine_similarity(
+                    sentence_features[1:],
+                    sentence_features[:1].expand(sentence_features.size(0) - 1, -1),
+                    dim=-1,
+                )
 
         best_candidate = None
         best_score = None
         denom = max(len(self._candidate_list(candidates)) - 1, 1)
-        for (candidate, rank, word_similarity), semantic_score in zip(trial_meta, semantic_scores):
+        for idx, ((candidate, rank, word_similarity), semantic_score) in enumerate(zip(trial_meta, semantic_scores)):
             semantic_value = float(semantic_score.item())
             if semantic_value < self.semantic_threshold:
                 continue
+            sentence_semantic_value = None
+            if sentence_semantic_scores is not None:
+                sentence_semantic_value = float(sentence_semantic_scores[idx].item())
+                if sentence_semantic_value < self.sentence_semantic_threshold:
+                    continue
             attack_rank_score = 1.0 - min(rank, denom) / denom
             score = attack_rank_score + 0.6 * word_similarity + 1.2 * semantic_value
+            if sentence_semantic_value is not None:
+                score = score + self.sentence_semantic_weight * sentence_semantic_value
             if best_score is None or score > best_score:
                 best_candidate = candidate
                 best_score = score

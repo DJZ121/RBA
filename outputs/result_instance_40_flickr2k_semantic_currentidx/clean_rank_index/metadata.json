@@ -1,0 +1,7 @@
+{
+  "dataset": "flickr30k",
+  "num_image": 2000,
+  "num_text": 10000,
+  "source_annotation_file": "./data_annotation/flickr30k_train_2k.json",
+  "rank_index_mode": "current"
+}

@@ -1,3 +1,0 @@
-samples,clean_correct,adv_correct,attack_success,clean_acc,adv_acc,asr,mean_clean_iou,mean_adv_iou,model
-2000,1670,587,1114,83.5,29.35,66.71,0.739,0.3008,XVLM
-2000,1077,1042,108,53.85,52.1,10.03,0.5401,0.5204,GroundingDINO
