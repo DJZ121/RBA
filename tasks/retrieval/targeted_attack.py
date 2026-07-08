@@ -58,6 +58,14 @@ parser.add_argument('--sentence_semantic_threshold', type=float, default=0.92,
                     help='Minimum sentence-level semantic cosine for candidate word replacement.')
 parser.add_argument('--sentence_semantic_weight', type=float, default=1.5,
                     help='Candidate ranking weight for sentence-level semantic preservation.')
+parser.add_argument('--hard_negative_targets', action='store_true',
+                    help='Use top-k hard negative targets instead of the least similar random target.')
+parser.add_argument('--hard_negative_topk', type=int, default=2,
+                    help='Number of hard negative target groups used by target and rank-aware losses.')
+parser.add_argument('--rank_margin_weight', type=float, default=0.0,
+                    help='Weight for rank-aware margin loss. Default keeps the original objective unchanged.')
+parser.add_argument('--rank_margin', type=float, default=0.2,
+                    help='Margin for rank-aware positive-vs-negative similarity loss.')
 args = parser.parse_args()
 
 filter_words = get_filter_words()
@@ -91,10 +99,17 @@ def image_loss_func(adv_imgs_embeds, imgs_embeds, txts_embeds, txt2img, target_t
     average_similarity = torch.zeros(imgs_embeds.size(0), len(target_img2txt), device=device)
     for i in range(average_similarity.size(1)):
         average_similarity[:, i] = torch.mean(similarity[:, target_img2txt[i]], dim=-1)
-    index = torch.min(average_similarity, dim=-1).indices
     target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
-    for i in range(target_it_labels.size(0)):
-        target_it_labels[i][target_img2txt[index[i]]] = 1
+    if args.hard_negative_targets:
+        k = min(args.hard_negative_topk, average_similarity.size(1))
+        indices = torch.topk(average_similarity, k=k, dim=-1, largest=True).indices
+        for i in range(target_it_labels.size(0)):
+            for index in indices[i]:
+                target_it_labels[i][target_img2txt[index.item()]] = 1
+    else:
+        index = torch.min(average_similarity, dim=-1).indices
+        for i in range(target_it_labels.size(0)):
+            target_it_labels[i][target_img2txt[index[i]]] = 1
 
     loss_target = (target_it_sim_matrix * target_it_labels).sum(-1).mean()
     it_sim_matrix = torch.exp((adv_imgs_embeds @ txts_embeds.T) / temperature)
@@ -110,9 +125,15 @@ def text_loss_func(adv_txt_embeds, img_embeds, txt2img, target_img_embeds, tempe
     target_it_sim_matrix = torch.exp((adv_txt_embeds @ target_img_embeds.T) / temperature)
     target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
     similarity = adv_txt_embeds @ target_img_embeds.T
-    index = torch.min(similarity, dim=-1).indices
-    for i in range(target_it_labels.size(0)):
-        target_it_labels[i][index[i]] = 1
+    if args.hard_negative_targets:
+        k = min(args.hard_negative_topk, target_img_embeds.size(0))
+        indices = torch.topk(similarity, k=k, dim=-1, largest=True).indices
+        for i in range(target_it_labels.size(0)):
+            target_it_labels[i][indices[i]] = 1
+    else:
+        index = torch.min(similarity, dim=-1).indices
+        for i in range(target_it_labels.size(0)):
+            target_it_labels[i][index[i]] = 1
 
     loss_target = (target_it_sim_matrix * target_it_labels).sum(-1).mean()
     it_sim_matrix = torch.exp((adv_txt_embeds @ img_embeds.T) / temperature)
@@ -121,6 +142,49 @@ def text_loss_func(adv_txt_embeds, img_embeds, txt2img, target_img_embeds, tempe
         it_labels[i, txt2img[i]] = 1
     loss_untarget = (it_sim_matrix * it_labels).sum(-1).mean()
     return torch.log(loss_untarget / (loss_untarget + loss_target))
+
+
+def image_rank_margin_loss(adv_img_embeds, clean_img_embeds, txt_embeds, txt2img,
+                           target_txt_embeds, target_img2txt, margin, topk):
+    device = adv_img_embeds.device
+    positive = []
+    negative = []
+    hard_similarity = clean_img_embeds.detach() @ target_txt_embeds.detach().T
+    hard_group_similarity = torch.zeros(clean_img_embeds.size(0), len(target_img2txt), device=device)
+    for i, text_ids in enumerate(target_img2txt):
+        hard_group_similarity[:, i] = hard_similarity[:, text_ids].mean(dim=-1)
+    k = min(topk, hard_group_similarity.size(1))
+    hard_indices = torch.topk(hard_group_similarity, k=k, dim=-1, largest=True).indices
+    for image_idx in range(adv_img_embeds.size(0)):
+        pos_ids = [txt_idx for txt_idx, mapped_image in enumerate(txt2img) if mapped_image == image_idx]
+        if not pos_ids:
+            continue
+        positive.append((adv_img_embeds[image_idx] @ txt_embeds[pos_ids].T).mean())
+        neg_values = []
+        for hard_idx in hard_indices[image_idx]:
+            neg_ids = target_img2txt[hard_idx.item()]
+            neg_values.append((adv_img_embeds[image_idx] @ target_txt_embeds[neg_ids].T).mean())
+        negative.append(torch.stack(neg_values).mean())
+    if not positive:
+        return torch.tensor(0.0, dtype=torch.float32, device=device)
+    positive = torch.stack(positive)
+    negative = torch.stack(negative)
+    return F.relu(margin + positive - negative).mean()
+
+
+def text_rank_margin_loss(adv_txt_embeds, origin_txt_embeds, img_embeds, txt2img,
+                          target_img_embeds, margin, topk):
+    device = adv_txt_embeds.device
+    positive = adv_txt_embeds @ img_embeds.T
+    positive = positive[torch.arange(adv_txt_embeds.size(0), device=device), torch.tensor(txt2img, device=device)]
+    hard_similarity = origin_txt_embeds.detach() @ target_img_embeds.detach().T
+    k = min(topk, target_img_embeds.size(0))
+    hard_indices = torch.topk(hard_similarity, k=k, dim=-1, largest=True).indices
+    negative_values = []
+    for text_idx in range(adv_txt_embeds.size(0)):
+        negative_values.append((adv_txt_embeds[text_idx] @ target_img_embeds[hard_indices[text_idx]].T).mean())
+    negative = torch.stack(negative_values)
+    return F.relu(margin + positive - negative).mean()
 
 
 def build_batch_mapping(texts_group, text_ids_groups):
@@ -283,6 +347,10 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
                 adv_img_embeds[start:end], scaled_img_embeds[start:end], txt_supervisions, txt2img,
                 target_txt_supervisions, target_img2txt, args.temperature)
         loss_image = loss_image_info - args.alpha * loss_image_mse
+        if args.rank_margin_weight > 0:
+            loss_image = loss_image + args.rank_margin_weight * image_rank_margin_loss(
+                adv_img_embeds[:b], scaled_img_embeds[:b], txt_supervisions, txt2img,
+                target_txt_supervisions, target_img2txt, args.rank_margin, args.hard_negative_topk)
 
         step_text_inputs = tokenizer(texts, padding='max_length', truncation=True, max_length=30,
                                      return_tensors='pt').to(device)
@@ -293,6 +361,10 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
                                         args.temperature)
         loss_text_mse = F.mse_loss(adv_txt_embeds, origin_text_embeds, reduction='sum')
         loss_text = loss_text_info - args.alpha * loss_text_mse
+        if args.rank_margin_weight > 0:
+            loss_text = loss_text + args.rank_margin_weight * text_rank_margin_loss(
+                adv_txt_embeds, origin_text_embeds, img_supervisions, txt2img,
+                target_img_supervisions, args.rank_margin, args.hard_negative_topk)
 
         loss = loss_image + loss_text
         loss.backward()
