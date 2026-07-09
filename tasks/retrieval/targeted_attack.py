@@ -66,11 +66,41 @@ parser.add_argument('--rank_margin_weight', type=float, default=0.0,
                     help='Weight for rank-aware margin loss. Default keeps the original objective unchanged.')
 parser.add_argument('--rank_margin', type=float, default=0.2,
                     help='Margin for rank-aware positive-vs-negative similarity loss.')
+parser.add_argument('--image_grad_momentum', type=float, default=0.0,
+                    help='Momentum smoothing for image-delta gradients. 0 keeps the original Adam update.')
+parser.add_argument('--feature_dropout_p', type=float, default=0.0,
+                    help='Shared feature-dimension dropout probability for retrieval losses. 0 disables it.')
+parser.add_argument('--feature_dropout_samples', type=int, default=1,
+                    help='Number of feature-dropout samples averaged per loss call.')
 args = parser.parse_args()
 
 filter_words = get_filter_words()
 model_list = ['ALBEF', 'TCL', 'BLIP', 'XVLM', 'ViT-B/16', 'RN101']
 record = {model_name: {} for model_name in model_list}
+
+
+def feature_similarity(left, right):
+    if args.feature_dropout_p <= 0:
+        return left @ right.T
+    keep_prob = 1.0 - args.feature_dropout_p
+    if keep_prob <= 0:
+        raise ValueError('--feature_dropout_p must be smaller than 1.0')
+    mask = (torch.rand(1, left.size(-1), device=left.device) < keep_prob).float()
+    if mask.sum() == 0:
+        mask[0, torch.randint(left.size(-1), (1,), device=left.device)] = 1.0
+    left_drop = F.normalize(left * mask, dim=-1)
+    right_drop = F.normalize(right * mask, dim=-1)
+    return left_drop @ right_drop.T
+
+
+def average_feature_dropout_loss(loss_func):
+    samples = max(1, int(args.feature_dropout_samples))
+    if args.feature_dropout_p <= 0 or samples == 1:
+        return loss_func()
+    loss = 0.0
+    for _ in range(samples):
+        loss = loss + loss_func()
+    return loss / samples
 
 
 def get_scaled_imgs(imgs, scales=None, device='cuda'):
@@ -94,54 +124,57 @@ def get_scaled_imgs(imgs, scales=None, device='cuda'):
 def image_loss_func(adv_imgs_embeds, imgs_embeds, txts_embeds, txt2img, target_txt_embeds, target_img2txt,
                     temperature):
     device = adv_imgs_embeds.device
-    target_it_sim_matrix = torch.exp((adv_imgs_embeds @ target_txt_embeds.T) / temperature)
     similarity = imgs_embeds @ target_txt_embeds.T
     average_similarity = torch.zeros(imgs_embeds.size(0), len(target_img2txt), device=device)
     for i in range(average_similarity.size(1)):
         average_similarity[:, i] = torch.mean(similarity[:, target_img2txt[i]], dim=-1)
-    target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
     if args.hard_negative_targets:
         k = min(args.hard_negative_topk, average_similarity.size(1))
-        indices = torch.topk(average_similarity, k=k, dim=-1, largest=True).indices
-        for i in range(target_it_labels.size(0)):
-            for index in indices[i]:
-                target_it_labels[i][target_img2txt[index.item()]] = 1
+        hard_indices = torch.topk(average_similarity, k=k, dim=-1, largest=True).indices
     else:
-        index = torch.min(average_similarity, dim=-1).indices
-        for i in range(target_it_labels.size(0)):
-            target_it_labels[i][target_img2txt[index[i]]] = 1
+        hard_indices = torch.min(average_similarity, dim=-1).indices.unsqueeze(1)
 
-    loss_target = (target_it_sim_matrix * target_it_labels).sum(-1).mean()
-    it_sim_matrix = torch.exp((adv_imgs_embeds @ txts_embeds.T) / temperature)
-    it_labels = torch.zeros(it_sim_matrix.shape, device=device)
-    for i in range(len(txt2img)):
-        it_labels[txt2img[i], i] = 1
-    loss_untarget = (it_sim_matrix * it_labels).sum(-1).mean()
-    return torch.log(loss_untarget / (loss_untarget + loss_target))
+    def single_loss():
+        target_it_sim_matrix = torch.exp(feature_similarity(adv_imgs_embeds, target_txt_embeds) / temperature)
+        target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
+        for i in range(target_it_labels.size(0)):
+            for index in hard_indices[i]:
+                target_it_labels[i][target_img2txt[index.item()]] = 1
+        loss_target = (target_it_sim_matrix * target_it_labels).sum(-1).mean()
+        it_sim_matrix = torch.exp(feature_similarity(adv_imgs_embeds, txts_embeds) / temperature)
+        it_labels = torch.zeros(it_sim_matrix.shape, device=device)
+        for i in range(len(txt2img)):
+            it_labels[txt2img[i], i] = 1
+        loss_untarget = (it_sim_matrix * it_labels).sum(-1).mean()
+        return torch.log(loss_untarget / (loss_untarget + loss_target))
+
+    return average_feature_dropout_loss(single_loss)
 
 
 def text_loss_func(adv_txt_embeds, img_embeds, txt2img, target_img_embeds, temperature):
     device = adv_txt_embeds.device
-    target_it_sim_matrix = torch.exp((adv_txt_embeds @ target_img_embeds.T) / temperature)
-    target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
     similarity = adv_txt_embeds @ target_img_embeds.T
     if args.hard_negative_targets:
         k = min(args.hard_negative_topk, target_img_embeds.size(0))
-        indices = torch.topk(similarity, k=k, dim=-1, largest=True).indices
-        for i in range(target_it_labels.size(0)):
-            target_it_labels[i][indices[i]] = 1
+        hard_indices = torch.topk(similarity, k=k, dim=-1, largest=True).indices
     else:
-        index = torch.min(similarity, dim=-1).indices
-        for i in range(target_it_labels.size(0)):
-            target_it_labels[i][index[i]] = 1
+        hard_indices = torch.min(similarity, dim=-1).indices.unsqueeze(1)
 
-    loss_target = (target_it_sim_matrix * target_it_labels).sum(-1).mean()
-    it_sim_matrix = torch.exp((adv_txt_embeds @ img_embeds.T) / temperature)
-    it_labels = torch.zeros(it_sim_matrix.shape, device=device)
-    for i in range(len(txt2img)):
-        it_labels[i, txt2img[i]] = 1
-    loss_untarget = (it_sim_matrix * it_labels).sum(-1).mean()
-    return torch.log(loss_untarget / (loss_untarget + loss_target))
+    def single_loss():
+        target_it_sim_matrix = torch.exp(feature_similarity(adv_txt_embeds, target_img_embeds) / temperature)
+        target_it_labels = torch.zeros_like(target_it_sim_matrix).to(device)
+        for i in range(target_it_labels.size(0)):
+            for index in hard_indices[i]:
+                target_it_labels[i][index] = 1
+        loss_target = (target_it_sim_matrix * target_it_labels).sum(-1).mean()
+        it_sim_matrix = torch.exp(feature_similarity(adv_txt_embeds, img_embeds) / temperature)
+        it_labels = torch.zeros(it_sim_matrix.shape, device=device)
+        for i in range(len(txt2img)):
+            it_labels[i, txt2img[i]] = 1
+        loss_untarget = (it_sim_matrix * it_labels).sum(-1).mean()
+        return torch.log(loss_untarget / (loss_untarget + loss_target))
+
+    return average_feature_dropout_loss(single_loss)
 
 
 def image_rank_margin_loss(adv_img_embeds, clean_img_embeds, txt_embeds, txt2img,
@@ -159,11 +192,21 @@ def image_rank_margin_loss(adv_img_embeds, clean_img_embeds, txt_embeds, txt2img
         pos_ids = [txt_idx for txt_idx, mapped_image in enumerate(txt2img) if mapped_image == image_idx]
         if not pos_ids:
             continue
-        positive.append((adv_img_embeds[image_idx] @ txt_embeds[pos_ids].T).mean())
         neg_values = []
+        pos_sim = average_feature_dropout_loss(
+            lambda image_idx=image_idx, pos_ids=pos_ids: feature_similarity(
+                adv_img_embeds[image_idx:image_idx + 1], txt_embeds[pos_ids]
+            ).mean()
+        )
         for hard_idx in hard_indices[image_idx]:
             neg_ids = target_img2txt[hard_idx.item()]
-            neg_values.append((adv_img_embeds[image_idx] @ target_txt_embeds[neg_ids].T).mean())
+            neg_sim = average_feature_dropout_loss(
+                lambda image_idx=image_idx, neg_ids=neg_ids: feature_similarity(
+                    adv_img_embeds[image_idx:image_idx + 1], target_txt_embeds[neg_ids]
+                ).mean()
+            )
+            neg_values.append(neg_sim)
+        positive.append(pos_sim)
         negative.append(torch.stack(neg_values).mean())
     if not positive:
         return torch.tensor(0.0, dtype=torch.float32, device=device)
@@ -175,14 +218,21 @@ def image_rank_margin_loss(adv_img_embeds, clean_img_embeds, txt_embeds, txt2img
 def text_rank_margin_loss(adv_txt_embeds, origin_txt_embeds, img_embeds, txt2img,
                           target_img_embeds, margin, topk):
     device = adv_txt_embeds.device
-    positive = adv_txt_embeds @ img_embeds.T
+    positive = feature_similarity(adv_txt_embeds, img_embeds)
     positive = positive[torch.arange(adv_txt_embeds.size(0), device=device), torch.tensor(txt2img, device=device)]
     hard_similarity = origin_txt_embeds.detach() @ target_img_embeds.detach().T
     k = min(topk, target_img_embeds.size(0))
     hard_indices = torch.topk(hard_similarity, k=k, dim=-1, largest=True).indices
     negative_values = []
     for text_idx in range(adv_txt_embeds.size(0)):
-        negative_values.append((adv_txt_embeds[text_idx] @ target_img_embeds[hard_indices[text_idx]].T).mean())
+        negative_values.append(
+            average_feature_dropout_loss(
+                lambda text_idx=text_idx: feature_similarity(
+                    adv_txt_embeds[text_idx:text_idx + 1],
+                    target_img_embeds[hard_indices[text_idx]]
+                ).mean()
+            )
+        )
     negative = torch.stack(negative_values)
     return F.relu(margin + positive - negative).mean()
 
@@ -317,6 +367,7 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
         base_lrs=(args.instance_image_lr, args.instance_text_lr),
         max_steps=args.instance_steps,
     )
+    image_grad_velocity = torch.zeros_like(delta, device=device) if args.image_grad_momentum > 0 else None
 
     if scales is None:
         scales_num = 1
@@ -368,6 +419,11 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
 
         loss = loss_image + loss_text
         loss.backward()
+        if image_grad_velocity is not None and delta.grad is not None:
+            grad = delta.grad.detach()
+            grad = grad / (grad.abs().mean(dim=(1, 2, 3), keepdim=True) + 1e-12)
+            image_grad_velocity.mul_(args.image_grad_momentum).add_(grad)
+            delta.grad.copy_(image_grad_velocity)
         optimizer.step()
         if lr_scheduler.step(loss):
             break
