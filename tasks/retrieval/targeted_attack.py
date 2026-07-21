@@ -27,6 +27,7 @@ from adaptive_optimization import AdaptiveLRScheduler
 from text_perturbation import TextAttacker
 from dataset import paired_dataset
 from models.clip_model.simple_tokenizer import SimpleTokenizer
+from retrieval_diagnostics import save_retrieval_diagnostics
 from retrieval_visualization import save_targeted_retrieval_examples
 from utils import get_filter_words, load_model
 
@@ -52,6 +53,8 @@ parser.add_argument('--instance_image_lr', type=float, default=0.003)
 parser.add_argument('--instance_text_lr', type=float, default=0.01)
 parser.add_argument('--output', type=str, default='result_instance')
 parser.add_argument('--visualize_examples', type=int, default=6)
+parser.add_argument('--diagnostic_examples', type=int, default=0,
+                    help='Save full optimization/text/retrieval traces for the first N images. 0 disables it.')
 parser.add_argument('--rank_index_mode', choices=['std', 'current'], default='std',
                     help='std uses precomputed std_eval_idx; current builds clean rank indices for this annotation file.')
 parser.add_argument('--sentence_semantic_threshold', type=float, default=0.92,
@@ -77,6 +80,14 @@ args = parser.parse_args()
 filter_words = get_filter_words()
 model_list = ['ALBEF', 'TCL', 'BLIP', 'XVLM', 'ViT-B/16', 'RN101']
 record = {model_name: {} for model_name in model_list}
+
+
+def eval_model_name(model_name):
+    if model_name == 'ViT-B/16':
+        return 'CLIP_ViT'
+    if model_name == 'RN101':
+        return 'CLIP_CNN'
+    return model_name
 
 
 def feature_similarity(left, right):
@@ -269,10 +280,6 @@ def select_positions(text_helper, source_model, texts, net, origin_embeds):
         important_scores = text_helper.get_important_scores(text, net, origin_embeds[i],
                                                             text_helper.batch_size, text_helper.max_length)
         ranked = sorted(enumerate(important_scores), key=lambda x: x[1], reverse=True)
-        if args.source_model in ['ViT-B/16', 'RN101']:
-            position.append([ranked[j][0] + 1 for j in range(args.word_num)])
-            continue
-
         words, _, keys = text_helper._tokenize(text)
         cur_pos, cur_pad = [], []
         for word_index, _ in ranked:
@@ -282,12 +289,13 @@ def select_positions(text_helper, source_model, texts, net, origin_embeds):
                 continue
             if words[word_index] in filter_words:
                 continue
-            if keys[word_index][0] > text_helper.max_length - 2:
+            if keys[word_index][0] > text_helper._max_token_position():
                 continue
-            cur_pos.append(keys[word_index][0])
+            token_offset = 1 if args.source_model in ['ViT-B/16', 'RN101'] else 0
+            cur_pos.append(keys[word_index][0] + token_offset)
             cur_pad.append(keys[word_index][1] - keys[word_index][0] - 1)
         while len(cur_pos) < args.word_num:
-            cur_pos.append(min(1, text_helper.max_length - 1))
+            cur_pos.append(1)
             cur_pad.append(0)
         position.append(cur_pos)
         padding_zero.append(cur_pad)
@@ -323,7 +331,10 @@ def nearest_adv_words(text_embedding, tokenizer, device):
                 word = tokenizer._convert_id_to_token(min_id)
             else:
                 simple_tokenizer = SimpleTokenizer()
-                word = simple_tokenizer.decoder[min_id].replace('</w>', '')
+                decoded = simple_tokenizer.decoder[min_id]
+                if not decoded.endswith('</w>'):
+                    continue
+                word = decoded[:-4]
             if word not in filter_words:
                 candidates.append(word)
         adv_words.append(candidates)
@@ -332,7 +343,7 @@ def nearest_adv_words(text_embedding, tokenizer, device):
 
 def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts, txt2img, img2txt,
                             target_imgs, target_texts, target_img2txt, images_normalize, scales,
-                            min_norm, max_norm, device):
+                            min_norm, max_norm, device, collect_trace=False):
     eps = args.eps / 255
     b = images.size(0)
 
@@ -368,13 +379,14 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
         max_steps=args.instance_steps,
     )
     image_grad_velocity = torch.zeros_like(delta, device=device) if args.image_grad_momentum > 0 else None
+    optimization_trace = []
 
     if scales is None:
         scales_num = 1
     else:
         scales_num = len(scales) + 1
 
-    for _ in range(args.instance_steps):
+    for step in range(args.instance_steps):
         optimizer.zero_grad()
         delta.data.clamp_(-eps, eps)
         text_embedding_norm = normalize_text_embedding(text_embedding, min_norm, max_norm)
@@ -425,6 +437,21 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
             image_grad_velocity.mul_(args.image_grad_momentum).add_(grad)
             delta.grad.copy_(image_grad_velocity)
         optimizer.step()
+        if collect_trace:
+            optimization_trace.append({
+                'step': step + 1,
+                'loss_total': float(loss.detach().item()),
+                'loss_image': float(loss_image.detach().item()),
+                'loss_image_target': float(loss_image_info.detach().item()),
+                'loss_image_feature_mse': float(loss_image_mse.detach().item()),
+                'loss_text': float(loss_text.detach().item()),
+                'loss_text_target': float(loss_text_info.detach().item()),
+                'loss_text_feature_mse': float(loss_text_mse.detach().item()),
+                'image_lr': float(optimizer.param_groups[0]['lr']),
+                'text_lr': float(optimizer.param_groups[1]['lr']),
+                'delta_linf': float(delta.detach().abs().max().item()),
+                'delta_mean_abs': float(delta.detach().abs().mean().item()),
+            })
         if lr_scheduler.step(loss):
             break
 
@@ -433,9 +460,20 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
         final_text_embedding = normalize_text_embedding(text_embedding, min_norm, max_norm)
         adv_words = nearest_adv_words(final_text_embedding, tokenizer, device)
         text_helper.adv_words = adv_words
-        adv_texts = text_helper.get_adv_text(source_model, texts)
+        if collect_trace:
+            adv_texts, text_trace = text_helper.get_adv_text(source_model, texts, return_trace=True)
+        else:
+            adv_texts = text_helper.get_adv_text(source_model, texts)
+            text_trace = None
         source_adv_images = torch.clamp(images + delta.detach(), 0.0, 1.0)
-    return source_adv_images, adv_texts
+    trace = None
+    if collect_trace:
+        trace = {
+            'optimization': optimization_trace,
+            'text_attack': text_trace,
+            'nearest_word_candidates': adv_words,
+        }
+    return source_adv_images, adv_texts, trace
 
 
 @torch.no_grad()
@@ -585,8 +623,8 @@ def itm_eval(scores_i2t, scores_t2i, img2txt, txt2img, model_name, clean_rank_in
 
 def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, data_loader, target_loader,
              device, config):
-    if args.source_model not in ['ALBEF', 'TCL', 'BLIP', 'XVLM']:
-        raise NotImplementedError('Instance text attack currently supports BERT-style source models.')
+    if args.source_model not in ['ALBEF', 'TCL', 'BLIP', 'XVLM', 'ViT-B/16', 'RN101']:
+        raise NotImplementedError('Instance attack source model is not supported: {}'.format(args.source_model))
 
     for model_name in model_list:
         record[model_name]['model'] = record[model_name]['model'].to(device)
@@ -638,6 +676,8 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
     clean_source_text_feats = None
     image_only_adv_source_feats = None
     adv_image_examples = None
+    adv_text_examples = [None] * num_text if args.diagnostic_examples > 0 else None
+    diagnostic_records = []
     clean_record = {model_name: {} for model_name in model_list} if args.rank_index_mode == 'current' else None
 
     for model_name in model_list:
@@ -681,7 +721,7 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                 clean_record[model_name]['text_feats'] = torch.zeros(
                     num_text, record[model_name]['model'].visual.output_dim)
 
-    if args.visualize_examples > 0:
+    if args.visualize_examples > 0 or args.diagnostic_examples > 0:
         clean_source_image_feats = torch.zeros_like(record[args.source_model]['image_feats'])
         clean_source_text_feats = torch.zeros_like(record[args.source_model]['text_feats'])
         image_only_adv_source_feats = torch.zeros_like(record[args.source_model]['image_feats'])
@@ -700,10 +740,28 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
         target_imgs = target_imgs.to(device)
         target_texts, target_img2txt = build_target_mapping(target_texts_group)
 
-        source_adv_images, adv_texts = optimize_instance_batch(
+        collect_trace = len(diagnostic_records) < args.diagnostic_examples
+        source_adv_images, adv_texts, batch_trace = optimize_instance_batch(
             source_model, tokenizer, text_helper, images, texts, txt2img, img2txt,
             target_imgs, target_texts, target_img2txt, images_normalize, scales,
-            min_norm, max_norm, device)
+            min_norm, max_norm, device, collect_trace=collect_trace)
+
+        if adv_text_examples is not None:
+            for text_id, adv_text in zip(texts_ids, adv_texts):
+                adv_text_examples[int(text_id)] = adv_text
+        if collect_trace:
+            for local_idx, image_id in enumerate(images_ids):
+                if len(diagnostic_records) >= args.diagnostic_examples:
+                    break
+                local_text_ids = img2txt[local_idx]
+                diagnostic_records.append({
+                    'image_id': int(image_id),
+                    'text_ids': [int(texts_ids[idx]) for idx in local_text_ids],
+                    'original_texts': [texts[idx] for idx in local_text_ids],
+                    'target_texts': list(target_texts),
+                    'optimization': batch_trace['optimization'],
+                    'text_attack': [batch_trace['text_attack'][idx] for idx in local_text_ids],
+                })
 
         with torch.no_grad():
             if adv_image_examples is not None:
@@ -820,7 +878,7 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                 clean_sims = clean_record[model_name]['image_feats'] @ clean_record[model_name]['text_feats'].t()
                 clean_i2t = clean_sims.cpu().numpy()
                 clean_t2i = clean_sims.t().cpu().numpy()
-            eval_name = 'CLIP_ViT' if model_name == 'ViT-B/16' else 'CLIP_CNN' if model_name == 'RN101' else model_name
+            eval_name = eval_model_name(model_name)
             clean_tr, clean_ir = get_rank_indices(clean_i2t, clean_t2i,
                                                   data_loader.dataset.img2txt,
                                                   data_loader.dataset.txt2img)
@@ -828,21 +886,45 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
         save_clean_rank_indices(clean_rank_indices, f'./outputs/{args.output}',
                                 config['dataset'], num_image, num_text)
 
-    if clean_source_image_feats is not None:
+    if clean_source_image_feats is not None and args.visualize_examples > 0:
         clean_scores = (clean_source_image_feats @ clean_source_text_feats.t()).numpy()
         image_only_adv_scores = (image_only_adv_source_feats @ clean_source_text_feats.t()).numpy()
-        example_dir = os.path.join('outputs', args.output, 'retrieval_examples', args.source_model)
+        example_model_name = eval_model_name(args.source_model)
+        example_dir = os.path.join('outputs', args.output, 'retrieval_examples', example_model_name)
         save_targeted_retrieval_examples(data_loader.dataset, adv_image_examples, clean_scores,
                                          image_only_adv_scores, example_dir, args.visualize_examples)
 
+    if diagnostic_records:
+        source_eval_name = eval_model_name(args.source_model)
+        if clean_record is None:
+            raise ValueError('--diagnostic_examples requires --rank_index_mode current for an exact clean baseline.')
+        if args.source_model in ['ALBEF', 'TCL', 'XVLM', 'BLIP']:
+            diagnostic_clean_i2t, diagnostic_clean_t2i = retrieval_score(
+                clean_record, args.source_model, num_image, num_text, device=device)
+        else:
+            diagnostic_clean_i2t = (
+                clean_record[args.source_model]['image_feats'] @
+                clean_record[args.source_model]['text_feats'].t()
+            ).numpy()
+            diagnostic_clean_t2i = diagnostic_clean_i2t.T
+        diagnostic_dir = os.path.join('outputs', args.output, 'diagnostics', source_eval_name)
+        save_retrieval_diagnostics(
+            dataset=data_loader.dataset,
+            records=diagnostic_records,
+            adversarial_images=adv_image_examples,
+            adversarial_texts=adv_text_examples,
+            clean_scores_i2t=diagnostic_clean_i2t,
+            clean_scores_t2i=diagnostic_clean_t2i,
+            adversarial_scores_i2t=record[args.source_model]['score_matrix_i2t'],
+            adversarial_scores_t2i=record[args.source_model]['score_matrix_t2i'],
+            output_dir=diagnostic_dir,
+            model_name=args.source_model,
+            eps=args.eps / 255.0,
+        )
+
     result = {}
     for model_name in model_list:
-        if model_name in ['ALBEF', 'TCL', 'XVLM', 'BLIP']:
-            eval_name = model_name
-        elif model_name == 'ViT-B/16':
-            eval_name = 'CLIP_ViT'
-        else:
-            eval_name = 'CLIP_CNN'
+        eval_name = eval_model_name(model_name)
         record[model_name]['result'] = itm_eval(record[model_name]['score_matrix_i2t'],
                                                 record[model_name]['score_matrix_t2i'],
                                                 data_loader.dataset.img2txt,
@@ -859,7 +941,8 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
 
     save_dir = f'./outputs/{args.output}'
     os.makedirs(save_dir, exist_ok=True)
-    pd.DataFrame(result).to_excel(f"{save_dir}/{args.source_model}_{config['dataset']}.xlsx", index=False)
+    source_file_name = eval_model_name(args.source_model)
+    pd.DataFrame(result).to_excel(f"{save_dir}/{source_file_name}_{config['dataset']}.xlsx", index=False)
     torch.cuda.empty_cache()
     total_time = time.time() - start_time
     print('Evaluate time {}'.format(str(datetime.timedelta(seconds=int(total_time)))))
@@ -902,7 +985,7 @@ else:
         transforms.Resize((config['image_res'], config['image_res']), interpolation=Image.BICUBIC),
         transforms.ToTensor(),
     ])
-    n_px = record['ViT-B/16']['model'].visual.input_resolution
+    n_px = record[args.source_model]['model'].visual.input_resolution
     source_transform = transforms.Compose([
         transforms.Resize(n_px, interpolation=Image.BICUBIC),
         transforms.CenterCrop(n_px),

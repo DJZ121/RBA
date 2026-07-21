@@ -42,7 +42,7 @@ class TextAttacker():
         self.sentence_semantic_threshold = sentence_semantic_threshold
         self.sentence_semantic_weight = sentence_semantic_weight
 
-    def get_adv_text(self, net, texts):
+    def get_adv_text(self, net, texts, return_trace=False):
         device = self.ref_net.device
         text_inputs = self.tokenizer(texts, padding='max_length', truncation=True, max_length=self.max_length,
                                      return_tensors='pt').to(device)
@@ -54,6 +54,7 @@ class TextAttacker():
         else:
             origin_embeds = origin_output['text_feat'].flatten(1).detach()
         final_adverse = []
+        traces = []
         for i, text in enumerate(texts):
             # word importance eval
             important_scores = self.get_important_scores(text, net, origin_embeds[i], self.batch_size, self.max_length)
@@ -63,6 +64,23 @@ class TextAttacker():
             words, sub_words, keys = self._tokenize(text)
             final_words = copy.deepcopy(words)
             change = 0
+            text_trace = {
+                'original_text': text,
+                'word_sensitivity': [],
+                'replacement_attempts': [],
+            }
+            for rank, (word_index, score) in enumerate(list_of_index, 1):
+                text_trace['word_sensitivity'].append({
+                    'rank': rank,
+                    'word_index': int(word_index),
+                    'word': words[word_index] if word_index < len(words) else '',
+                    'score': float(score.detach().item() if hasattr(score, 'detach') else score),
+                    'eligible': bool(
+                        word_index < len(words)
+                        and words[word_index] not in filter_words
+                        and keys[word_index][0] <= self._max_token_position()
+                    ),
+                })
 
             for top_index in list_of_index:
                 if not self.adv_words or change >= len(self.adv_words):
@@ -71,18 +89,34 @@ class TextAttacker():
                 tgt_word = words[top_index[0]]
                 if tgt_word in filter_words:
                     continue
-                if keys[top_index[0]][0] > self.max_length - 2:
+                if keys[top_index[0]][0] > self._max_token_position():
                     continue
 
-                replacement = self._select_safe_replacement(net, words, top_index[0], self.adv_words[change],
-                                                            origin_embeds[i], device)
+                replacement_result = self._select_safe_replacement(
+                    net, words, top_index[0], self.adv_words[change], origin_embeds[i], device,
+                    return_trace=return_trace)
+                if return_trace:
+                    replacement, candidate_trace = replacement_result
+                    text_trace['replacement_attempts'].append({
+                        'word_index': int(top_index[0]),
+                        'word': tgt_word,
+                        'candidates': candidate_trace,
+                        'selected': replacement,
+                    })
+                else:
+                    replacement = replacement_result
                 change = change + 1
                 if replacement is None:
                     continue
                 final_words[top_index[0]] = replacement
 
             final_adverse.append(' '.join(final_words))
+            text_trace['adversarial_text'] = final_adverse[-1]
+            text_trace['changed'] = final_adverse[-1] != text
+            traces.append(text_trace)
 
+        if return_trace:
+            return final_adverse, traces
         return final_adverse
 
     def _candidate_list(self, candidates):
@@ -144,31 +178,41 @@ class TextAttacker():
         pooled = (token_embeddings * attention_mask).sum(dim=1) / attention_mask.sum(dim=1).clamp_min(1.0)
         return F.normalize(pooled, dim=-1)
 
-    def _select_safe_replacement(self, net, words, word_index, candidates, origin_embed, device):
+    def _select_safe_replacement(self, net, words, word_index, candidates, origin_embed, device,
+                                 return_trace=False):
         original_word = words[word_index]
         synonym_set = self._synonym_set(original_word)
         valid_candidates = []
+        trace = []
         for rank, candidate in enumerate(self._candidate_list(candidates)):
             candidate = str(candidate).strip().lower()
+            row = {'nearest_rank': rank + 1, 'candidate': candidate, 'accepted': False}
             if not self._is_safe_token(candidate, original_word):
+                row['rejection_reason'] = 'unsafe_or_unchanged_token'
+                trace.append(row)
                 continue
             if synonym_set is not None and candidate not in synonym_set:
+                row['rejection_reason'] = 'not_in_wordnet_synonyms'
+                trace.append(row)
                 continue
             word_similarity = self._word_similarity(original_word, candidate, device)
+            row['word_embedding_similarity'] = word_similarity
             if word_similarity < self.word_similarity_threshold:
+                row['rejection_reason'] = 'word_embedding_similarity_below_threshold'
+                trace.append(row)
                 continue
-            valid_candidates.append((candidate, rank, word_similarity))
+            valid_candidates.append((candidate, rank, word_similarity, row))
 
         if not valid_candidates:
-            return None
+            return (None, trace) if return_trace else None
 
         trial_texts = []
         trial_meta = []
         original_text = ' '.join(words)
-        for candidate, rank, word_similarity in valid_candidates:
+        for candidate, rank, word_similarity, row in valid_candidates:
             replaced = copy.deepcopy(words)
             replaced[word_index] = candidate
-            trial_meta.append((candidate, rank, word_similarity))
+            trial_meta.append((candidate, rank, word_similarity, row))
             trial_texts.append(' '.join(replaced))
 
         with torch.no_grad():
@@ -191,22 +235,43 @@ class TextAttacker():
         best_candidate = None
         best_score = None
         denom = max(len(self._candidate_list(candidates)) - 1, 1)
-        for idx, ((candidate, rank, word_similarity), semantic_score) in enumerate(zip(trial_meta, semantic_scores)):
+        for idx, ((candidate, rank, word_similarity, row), semantic_score) in enumerate(zip(trial_meta, semantic_scores)):
             semantic_value = float(semantic_score.item())
+            row['model_text_similarity'] = semantic_value
+            row['trial_text'] = trial_texts[idx]
             if semantic_value < self.semantic_threshold:
+                row['rejection_reason'] = 'model_text_similarity_below_threshold'
+                trace.append(row)
                 continue
             sentence_semantic_value = None
             if sentence_semantic_scores is not None:
                 sentence_semantic_value = float(sentence_semantic_scores[idx].item())
+                row['sentence_semantic_similarity'] = sentence_semantic_value
                 if sentence_semantic_value < self.sentence_semantic_threshold:
+                    row['rejection_reason'] = 'sentence_semantic_similarity_below_threshold'
+                    trace.append(row)
                     continue
             attack_rank_score = 1.0 - min(rank, denom) / denom
             score = attack_rank_score + 0.6 * word_similarity + 1.2 * semantic_value
             if sentence_semantic_value is not None:
                 score = score + self.sentence_semantic_weight * sentence_semantic_value
+            row['selector_score'] = score
+            row['accepted'] = True
+            row['rejection_reason'] = ''
+            trace.append(row)
             if best_score is None or score > best_score:
                 best_candidate = candidate
                 best_score = score
+        for row in trace:
+            row['selected'] = row.get('candidate') == best_candidate
+        trace.sort(key=lambda item: (
+            not item.get('selected', False),
+            not item.get('accepted', False),
+            -item.get('selector_score', float('-inf')),
+            item['nearest_rank'],
+        ))
+        if return_trace:
+            return best_candidate, trace
         return best_candidate
 
     def _synonym_set(self, word):
@@ -260,6 +325,10 @@ class TextAttacker():
         return embeddings
 
     def _token_id(self, token):
+        if self.model_name in ['ViT-B/16', 'RN101']:
+            from models.clip_model.simple_tokenizer import SimpleTokenizer
+            token_ids = SimpleTokenizer().encode(str(token))
+            return int(token_ids[0]) if len(token_ids) == 1 else None
         if hasattr(self.tokenizer, 'convert_tokens_to_ids'):
             token_id = self.tokenizer.convert_tokens_to_ids(token)
             unk_id = getattr(self.tokenizer, 'unk_token_id', None)
@@ -285,10 +354,27 @@ class TextAttacker():
         original_embed = embeddings[original_id]
         candidate_embed = embeddings[candidate_id]
         return float(F.cosine_similarity(original_embed.unsqueeze(0), candidate_embed.unsqueeze(0), dim=-1).item())
-        return None
+
+    def _max_token_position(self):
+        if self.model_name in ['ViT-B/16', 'RN101']:
+            return 75
+        return self.max_length - 2
 
     def _tokenize(self, text):
         words = text.split(' ')
+
+        if self.model_name in ['ViT-B/16', 'RN101']:
+            from models.clip_model.simple_tokenizer import SimpleTokenizer
+            clip_tokenizer = SimpleTokenizer()
+            sub_words = []
+            keys = []
+            index = 0
+            for word in words:
+                sub = clip_tokenizer.encode(word)
+                sub_words += sub
+                keys.append([index, index + len(sub)])
+                index += len(sub)
+            return words, sub_words, keys
 
         sub_words = []
         keys = []
@@ -305,8 +391,9 @@ class TextAttacker():
         words = text.split(' ')
         len_text = len(words)
         masked_words = []
+        mask_token = 'unknown' if self.model_name in ['ViT-B/16', 'RN101'] else '[UNK]'
         for i in range(len_text):
-            masked_words.append(words[0:i] + ['[UNK]'] + words[i + 1:])
+            masked_words.append(words[0:i] + [mask_token] + words[i + 1:])
         # list of words
         return masked_words
 
