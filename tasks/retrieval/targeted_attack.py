@@ -1,5 +1,7 @@
 import argparse
+import csv
 import datetime
+import io
 import json
 import os
 import random
@@ -13,7 +15,7 @@ import ruamel.yaml as yaml
 import torch
 import torch.backends.cudnn as cudnn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageFilter
 from torch.utils.data import DataLoader
 from torchvision import transforms
 from tqdm import tqdm
@@ -29,6 +31,14 @@ from dataset import paired_dataset
 from models.clip_model.simple_tokenizer import SimpleTokenizer
 from retrieval_diagnostics import save_retrieval_diagnostics
 from retrieval_visualization import save_targeted_retrieval_examples
+from tasks.api_vlm.sample_export import ApiSampleExporter
+from tasks.retrieval.defense_detection import (
+    detection_metrics,
+    effective_asr,
+    paired_consistency_scores,
+    save_detection_csv,
+    validation_thresholds,
+)
 from utils import get_filter_words, load_model
 
 
@@ -52,6 +62,11 @@ parser.add_argument('--instance_steps', type=int, default=40)
 parser.add_argument('--instance_image_lr', type=float, default=0.003)
 parser.add_argument('--instance_text_lr', type=float, default=0.01)
 parser.add_argument('--output', type=str, default='result_instance')
+parser.add_argument('--output_root', type=str,
+                    default='/home/djz/disk8t/djz/evolution/results/runs',
+                    help='Root directory for run outputs. Defaults to the shared evolution/results folder.')
+parser.add_argument('--run_id', type=str, default=None,
+                    help='Optional run id. If omitted, args.output is used; existing run dirs get a timestamp suffix.')
 parser.add_argument('--visualize_examples', type=int, default=6)
 parser.add_argument('--diagnostic_examples', type=int, default=0,
                     help='Save full optimization/text/retrieval traces for the first N images. 0 disables it.')
@@ -65,21 +80,93 @@ parser.add_argument('--hard_negative_targets', action='store_true',
                     help='Use top-k hard negative targets instead of the least similar random target.')
 parser.add_argument('--hard_negative_topk', type=int, default=2,
                     help='Number of hard negative target groups used by target and rank-aware losses.')
+parser.add_argument('--negative_target_strategy', choices=['default', 'easy', 'random', 'boundary'], default='default',
+                    help='Negative target selection for ablation. default preserves --hard_negative_targets behavior.')
 parser.add_argument('--rank_margin_weight', type=float, default=0.0,
                     help='Weight for rank-aware margin loss. Default keeps the original objective unchanged.')
 parser.add_argument('--rank_margin', type=float, default=0.2,
                     help='Margin for rank-aware positive-vs-negative similarity loss.')
 parser.add_argument('--image_grad_momentum', type=float, default=0.0,
                     help='Momentum smoothing for image-delta gradients. 0 keeps the original Adam update.')
+parser.add_argument('--image_grad_neighbor_samples', type=int, default=0,
+                    help='Average image-delta gradients over nearby perturbation points. 0 disables it.')
+parser.add_argument('--image_grad_neighbor_std', type=float, default=0.25,
+                    help='Neighbor radius as a fraction of eps for image gradient averaging.')
 parser.add_argument('--feature_dropout_p', type=float, default=0.0,
                     help='Shared feature-dimension dropout probability for retrieval losses. 0 disables it.')
 parser.add_argument('--feature_dropout_samples', type=int, default=1,
                     help='Number of feature-dropout samples averaged per loss call.')
+parser.add_argument('--defense', choices=['none', 'jpeg', 'resize_pad', 'bit_depth', 'denoise',
+                                          'text_purify', 'cross_modal', 'combined'],
+                    default='none',
+                    help='Optional test-time defense preprocessing. Default keeps the original evaluation unchanged.')
+parser.add_argument('--combined_image_defense', choices=['jpeg', 'resize_pad', 'bit_depth', 'denoise'],
+                    default='jpeg',
+                    help='Image preprocessing used by --defense combined.')
+parser.add_argument('--jpeg_quality', type=int, default=75)
+parser.add_argument('--resize_min', type=float, default=0.90)
+parser.add_argument('--resize_max', type=float, default=1.10)
+parser.add_argument('--bit_depth', type=int, default=5)
+parser.add_argument('--denoise_kernel', type=int, default=3)
+parser.add_argument('--defense_seed', type=int, default=42)
+parser.add_argument('--defense_validation_annotation', default=None,
+                    help='Clean validation annotation used only to calibrate cross-modal detection thresholds.')
+parser.add_argument('--defense_output_dir', default='/home/djz/disk8t/djz/evolution/results/defense')
+parser.add_argument('--save_defense_csv', action='store_true',
+                    help='Save defense clean/attack summary CSV. Disabled by default to preserve normal runs.')
+parser.add_argument('--export_api_samples', action='store_true',
+                    help='Export exact clean/adversarial samples for separate API black-box evaluation.')
+parser.add_argument('--api_export_dir', default=None,
+                    help='API sample directory. Defaults to <run_output_dir>/api_blackbox_samples.')
+parser.add_argument('--api_export_limit', type=int, default=0,
+                    help='Maximum exported images; 0 exports the complete evaluated split.')
 args = parser.parse_args()
 
 filter_words = get_filter_words()
 model_list = ['ALBEF', 'TCL', 'BLIP', 'XVLM', 'ViT-B/16', 'RN101']
 record = {model_name: {} for model_name in model_list}
+defense_stats = {
+    'adv_text_total': 0,
+    'adv_text_modified': 0,
+    'adv_modified_words': 0,
+    'adv_total_words': 0,
+    'clean_text_total': 0,
+    'clean_text_modified': 0,
+    'clean_modified_words': 0,
+    'clean_total_words': 0,
+}
+
+
+def resolve_run_output_dir():
+    output_root = Path(args.output_root).expanduser()
+    run_name = args.run_id or args.output
+    save_dir = output_root / run_name
+    if save_dir.exists() and any(save_dir.iterdir()):
+        suffix = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        save_dir = output_root / f'{run_name}_{suffix}'
+    save_dir.mkdir(parents=True, exist_ok=True)
+    return save_dir
+
+
+RUN_OUTPUT_DIR = resolve_run_output_dir()
+
+
+def save_run_metadata(config):
+    metadata = {
+        'timestamp': datetime.datetime.now().isoformat(timespec='seconds'),
+        'source_model': args.source_model,
+        'target_models': [eval_model_name(model_name) for model_name in model_list],
+        'dataset': config.get('dataset'),
+        'seed': args.seed,
+        'config_path': args.config,
+        'checkpoint': args.checkpoint,
+        'output_root': str(Path(args.output_root).expanduser()),
+        'run_output_dir': str(RUN_OUTPUT_DIR),
+        'args': vars(args),
+        'config': dict(config),
+    }
+    with open(RUN_OUTPUT_DIR / 'run_config.json', 'w', encoding='utf-8') as handle:
+        json.dump(metadata, handle, indent=2, ensure_ascii=False)
 
 
 def eval_model_name(model_name):
@@ -114,6 +201,22 @@ def average_feature_dropout_loss(loss_func):
     return loss / samples
 
 
+def negative_strategy():
+    if args.negative_target_strategy != 'default':
+        return args.negative_target_strategy
+    return 'boundary' if args.hard_negative_targets else 'easy'
+
+
+def select_negative_indices(similarity, topk):
+    strategy = negative_strategy()
+    k = max(1, min(topk, similarity.size(1)))
+    if strategy == 'boundary':
+        return torch.topk(similarity, k=k, dim=-1, largest=True).indices
+    if strategy == 'random':
+        return torch.randint(0, similarity.size(1), (similarity.size(0), k), device=similarity.device)
+    return torch.topk(similarity, k=k, dim=-1, largest=False).indices
+
+
 def get_scaled_imgs(imgs, scales=None, device='cuda'):
     if scales is None:
         return imgs
@@ -132,6 +235,112 @@ def get_scaled_imgs(imgs, scales=None, device='cuda'):
     return torch.cat([imgs] + result, 0)
 
 
+def _tensor_to_pil(image):
+    array = image.detach().cpu().clamp(0, 1).permute(1, 2, 0).numpy()
+    return Image.fromarray((array * 255).round().astype(np.uint8))
+
+
+def _pil_to_tensor(image, device):
+    array = np.asarray(image.convert('RGB')).astype(np.float32) / 255.0
+    return torch.from_numpy(array).permute(2, 0, 1).to(device)
+
+
+def _jpeg_defense(images):
+    defended = []
+    for image in images:
+        pil = _tensor_to_pil(image)
+        buffer = io.BytesIO()
+        pil.save(buffer, format='JPEG', quality=int(args.jpeg_quality))
+        buffer.seek(0)
+        defended.append(_pil_to_tensor(Image.open(buffer), image.device))
+    return torch.stack(defended, dim=0)
+
+
+def _bit_depth_defense(images):
+    levels = float(2 ** int(args.bit_depth) - 1)
+    return torch.round(images.clamp(0, 1) * levels) / levels
+
+
+def _denoise_defense(images):
+    kernel = max(1, int(args.denoise_kernel))
+    if kernel % 2 == 0:
+        kernel += 1
+    defended = []
+    for image in images:
+        pil = _tensor_to_pil(image)
+        defended.append(_pil_to_tensor(pil.filter(ImageFilter.MedianFilter(size=kernel)), image.device))
+    return torch.stack(defended, dim=0)
+
+
+def _resize_pad_defense(images, image_ids):
+    defended = []
+    _, height, width = images.shape[1:]
+    for local_idx, image in enumerate(images):
+        image_id = int(image_ids[local_idx]) if image_ids is not None else local_idx
+        rng = random.Random(args.defense_seed + image_id)
+        ratio = rng.uniform(args.resize_min, args.resize_max)
+        new_h = max(1, int(round(height * ratio)))
+        new_w = max(1, int(round(width * ratio)))
+        resized = F.interpolate(image.unsqueeze(0), size=(new_h, new_w),
+                                mode='bilinear', align_corners=False).squeeze(0)
+        if new_h <= height and new_w <= width:
+            top = (height - new_h) // 2
+            left = (width - new_w) // 2
+            canvas = torch.zeros_like(image)
+            canvas[:, top:top + new_h, left:left + new_w] = resized
+            defended.append(canvas)
+        else:
+            top = max(0, (new_h - height) // 2)
+            left = max(0, (new_w - width) // 2)
+            cropped = resized[:, top:top + height, left:left + width]
+            if cropped.shape[-2:] != (height, width):
+                cropped = F.interpolate(cropped.unsqueeze(0), size=(height, width),
+                                        mode='bilinear', align_corners=False).squeeze(0)
+            defended.append(cropped)
+    return torch.stack(defended, dim=0).clamp(0, 1)
+
+
+def apply_image_defense(images, image_ids=None):
+    image_defense = args.combined_image_defense if args.defense == 'combined' else args.defense
+    if image_defense == 'jpeg':
+        return _jpeg_defense(images)
+    if image_defense == 'resize_pad':
+        return _resize_pad_defense(images, image_ids)
+    if image_defense == 'bit_depth':
+        return _bit_depth_defense(images)
+    if image_defense == 'denoise':
+        return _denoise_defense(images)
+    return images
+
+
+def _purify_text(text):
+    words = str(text).split()
+    purified = []
+    for word in words:
+        clean = ''.join(ch for ch in word.lower() if ch.isalpha() or ch == '-').strip('-')
+        if clean:
+            purified.append(clean)
+    return ' '.join(purified)
+
+
+def apply_text_defense(texts, is_clean=False):
+    if args.defense not in ['text_purify', 'combined']:
+        return texts
+    purified = [_purify_text(text) for text in texts]
+    prefix = 'clean' if is_clean else 'adv'
+    for original, defended in zip(texts, purified):
+        original_words = str(original).split()
+        defended_words = str(defended).split()
+        defense_stats[f'{prefix}_text_total'] += 1
+        defense_stats[f'{prefix}_total_words'] += len(original_words)
+        changed_words = sum(a != b for a, b in zip(original_words, defended_words))
+        changed_words += abs(len(original_words) - len(defended_words))
+        defense_stats[f'{prefix}_modified_words'] += changed_words
+        if defended != original:
+            defense_stats[f'{prefix}_text_modified'] += 1
+    return purified
+
+
 def image_loss_func(adv_imgs_embeds, imgs_embeds, txts_embeds, txt2img, target_txt_embeds, target_img2txt,
                     temperature):
     device = adv_imgs_embeds.device
@@ -139,11 +348,7 @@ def image_loss_func(adv_imgs_embeds, imgs_embeds, txts_embeds, txt2img, target_t
     average_similarity = torch.zeros(imgs_embeds.size(0), len(target_img2txt), device=device)
     for i in range(average_similarity.size(1)):
         average_similarity[:, i] = torch.mean(similarity[:, target_img2txt[i]], dim=-1)
-    if args.hard_negative_targets:
-        k = min(args.hard_negative_topk, average_similarity.size(1))
-        hard_indices = torch.topk(average_similarity, k=k, dim=-1, largest=True).indices
-    else:
-        hard_indices = torch.min(average_similarity, dim=-1).indices.unsqueeze(1)
+    hard_indices = select_negative_indices(average_similarity, args.hard_negative_topk)
 
     def single_loss():
         target_it_sim_matrix = torch.exp(feature_similarity(adv_imgs_embeds, target_txt_embeds) / temperature)
@@ -165,11 +370,7 @@ def image_loss_func(adv_imgs_embeds, imgs_embeds, txts_embeds, txt2img, target_t
 def text_loss_func(adv_txt_embeds, img_embeds, txt2img, target_img_embeds, temperature):
     device = adv_txt_embeds.device
     similarity = adv_txt_embeds @ target_img_embeds.T
-    if args.hard_negative_targets:
-        k = min(args.hard_negative_topk, target_img_embeds.size(0))
-        hard_indices = torch.topk(similarity, k=k, dim=-1, largest=True).indices
-    else:
-        hard_indices = torch.min(similarity, dim=-1).indices.unsqueeze(1)
+    hard_indices = select_negative_indices(similarity, args.hard_negative_topk)
 
     def single_loss():
         target_it_sim_matrix = torch.exp(feature_similarity(adv_txt_embeds, target_img_embeds) / temperature)
@@ -197,8 +398,7 @@ def image_rank_margin_loss(adv_img_embeds, clean_img_embeds, txt_embeds, txt2img
     hard_group_similarity = torch.zeros(clean_img_embeds.size(0), len(target_img2txt), device=device)
     for i, text_ids in enumerate(target_img2txt):
         hard_group_similarity[:, i] = hard_similarity[:, text_ids].mean(dim=-1)
-    k = min(topk, hard_group_similarity.size(1))
-    hard_indices = torch.topk(hard_group_similarity, k=k, dim=-1, largest=True).indices
+    hard_indices = select_negative_indices(hard_group_similarity, topk)
     for image_idx in range(adv_img_embeds.size(0)):
         pos_ids = [txt_idx for txt_idx, mapped_image in enumerate(txt2img) if mapped_image == image_idx]
         if not pos_ids:
@@ -232,8 +432,7 @@ def text_rank_margin_loss(adv_txt_embeds, origin_txt_embeds, img_embeds, txt2img
     positive = feature_similarity(adv_txt_embeds, img_embeds)
     positive = positive[torch.arange(adv_txt_embeds.size(0), device=device), torch.tensor(txt2img, device=device)]
     hard_similarity = origin_txt_embeds.detach() @ target_img_embeds.detach().T
-    k = min(topk, target_img_embeds.size(0))
-    hard_indices = torch.topk(hard_similarity, k=k, dim=-1, largest=True).indices
+    hard_indices = select_negative_indices(hard_similarity, topk)
     negative_values = []
     for text_idx in range(adv_txt_embeds.size(0)):
         negative_values.append(
@@ -386,15 +585,8 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
     else:
         scales_num = len(scales) + 1
 
-    for step in range(args.instance_steps):
-        optimizer.zero_grad()
-        delta.data.clamp_(-eps, eps)
-        text_embedding_norm = normalize_text_embedding(text_embedding, min_norm, max_norm)
-
-        aug_imgs = images.detach() + torch.from_numpy(np.random.uniform(-eps, eps, images.shape)).float().to(device)
-        aug_imgs = torch.clamp(aug_imgs, 0.0, 1.0)
-        scaled_imgs = get_scaled_imgs(aug_imgs, scales, device)
-        scaled_delta = delta.repeat(scales_num, 1, 1, 1)
+    def compute_image_loss(current_delta, scaled_imgs):
+        scaled_delta = current_delta.repeat(scales_num, 1, 1, 1)
         adv_imgs = scaled_imgs + scaled_delta
 
         adv_img_output = source_model.inference_image(images_normalize(adv_imgs))
@@ -414,6 +606,17 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
             loss_image = loss_image + args.rank_margin_weight * image_rank_margin_loss(
                 adv_img_embeds[:b], scaled_img_embeds[:b], txt_supervisions, txt2img,
                 target_txt_supervisions, target_img2txt, args.rank_margin, args.hard_negative_topk)
+        return loss_image, loss_image_info, loss_image_mse
+
+    for step in range(args.instance_steps):
+        optimizer.zero_grad()
+        delta.data.clamp_(-eps, eps)
+        text_embedding_norm = normalize_text_embedding(text_embedding, min_norm, max_norm)
+
+        aug_imgs = images.detach() + torch.from_numpy(np.random.uniform(-eps, eps, images.shape)).float().to(device)
+        aug_imgs = torch.clamp(aug_imgs, 0.0, 1.0)
+        scaled_imgs = get_scaled_imgs(aug_imgs, scales, device)
+        loss_image, loss_image_info, loss_image_mse = compute_image_loss(delta, scaled_imgs)
 
         step_text_inputs = tokenizer(texts, padding='max_length', truncation=True, max_length=30,
                                      return_tensors='pt').to(device)
@@ -431,6 +634,19 @@ def optimize_instance_batch(source_model, tokenizer, text_helper, images, texts,
 
         loss = loss_image + loss_text
         loss.backward()
+        if args.image_grad_neighbor_samples > 0 and delta.grad is not None:
+            base_grad = delta.grad.detach().clone()
+            neighbor_grad = base_grad.clone()
+            text_grad = text_embedding.grad.detach().clone() if text_embedding.grad is not None else None
+            for _ in range(args.image_grad_neighbor_samples):
+                noise = torch.empty_like(delta).uniform_(-eps, eps) * args.image_grad_neighbor_std
+                neighbor_delta = (delta.detach() + noise).clamp(-eps, eps).requires_grad_(True)
+                neighbor_loss, _, _ = compute_image_loss(neighbor_delta, scaled_imgs.detach())
+                grad = torch.autograd.grad(neighbor_loss, neighbor_delta, retain_graph=False, create_graph=False)[0]
+                neighbor_grad.add_(grad.detach())
+            delta.grad.copy_(neighbor_grad / (args.image_grad_neighbor_samples + 1))
+            if text_grad is not None:
+                text_embedding.grad.copy_(text_grad)
         if image_grad_velocity is not None and delta.grad is not None:
             grad = delta.grad.detach()
             grad = grad / (grad.abs().mean(dim=(1, 2, 3), keepdim=True) + 1e-12)
@@ -621,6 +837,183 @@ def itm_eval(scores_i2t, scores_t2i, img2txt, txt2img, model_name, clean_rank_in
             'img_r1': asr_ir1, 'img_r5': asr_ir5, 'img_r10': asr_ir10}
 
 
+def clean_recall_from_rank_index(rank_index, num_image, num_text):
+    return {
+        'TR_R1': round(100.0 * len(rank_index['tr'][1]) / num_image, 2),
+        'TR_R5': round(100.0 * len(rank_index['tr'][5]) / num_image, 2),
+        'TR_R10': round(100.0 * len(rank_index['tr'][10]) / num_image, 2),
+        'IR_R1': round(100.0 * len(rank_index['ir'][1]) / num_text, 2),
+        'IR_R5': round(100.0 * len(rank_index['ir'][5]) / num_text, 2),
+        'IR_R10': round(100.0 * len(rank_index['ir'][10]) / num_text, 2),
+    }
+
+
+def defense_csv_name():
+    return {
+        'none': 'no_defense.csv',
+        'jpeg': 'jpeg.csv',
+        'resize_pad': 'random_resize_pad.csv',
+        'bit_depth': 'bit_depth.csv',
+        'denoise': 'image_denoise.csv',
+        'text_purify': 'text_purification.csv',
+        'combined': 'combined.csv',
+    }[args.defense]
+
+
+def load_no_defense_reference(output_dir):
+    path = Path(output_dir) / 'no_defense.csv'
+    if not path.is_file() or args.defense == 'none':
+        return None
+    with open(path, newline='', encoding='utf-8') as handle:
+        rows = list(csv.DictReader(handle))
+    return rows[0] if rows else None
+
+
+def save_defense_summary(clean_rank_indices, attack_results, num_image, num_text):
+    if not args.save_defense_csv:
+        return
+    if args.defense == 'cross_modal':
+        return
+    if clean_rank_indices is None:
+        raise ValueError('--save_defense_csv requires --rank_index_mode current to record clean retrieval performance.')
+    output_dir = Path(args.defense_output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    row = {
+        'defense': args.defense,
+        'source_model': args.source_model,
+        'dataset': config['dataset'],
+        'jpeg_quality': args.jpeg_quality if args.defense in ['jpeg', 'combined'] else 'NA',
+        'resize_min': args.resize_min if args.defense == 'resize_pad' else 'NA',
+        'resize_max': args.resize_max if args.defense == 'resize_pad' else 'NA',
+        'bit_depth': args.bit_depth if args.defense == 'bit_depth' else 'NA',
+        'denoise_kernel': args.denoise_kernel if args.defense == 'denoise' else 'NA',
+    }
+    for model_name in model_list:
+        eval_name = eval_model_name(model_name)
+        clean_metrics = clean_recall_from_rank_index(clean_rank_indices[eval_name], num_image, num_text)
+        for key, value in clean_metrics.items():
+            row[f'{eval_name}_Clean_{key}'] = value
+        row[f'{eval_name}_TR_ASR1'] = attack_results[model_name]['txt_r1']
+        row[f'{eval_name}_IR_ASR1'] = attack_results[model_name]['img_r1']
+
+    source_eval = eval_model_name(args.source_model)
+    row['Clean_TR_R1'] = row[f'{source_eval}_Clean_TR_R1']
+    row['Clean_IR_R1'] = row[f'{source_eval}_Clean_IR_R1']
+    row['Clean_TR_R5'] = row[f'{source_eval}_Clean_TR_R5']
+    row['Clean_IR_R5'] = row[f'{source_eval}_Clean_IR_R5']
+    row['Clean_TR_R10'] = row[f'{source_eval}_Clean_TR_R10']
+    row['Clean_IR_R10'] = row[f'{source_eval}_Clean_IR_R10']
+    row['WB_TR'] = attack_results[args.source_model]['txt_r1']
+    row['WB_IR'] = attack_results[args.source_model]['img_r1']
+    target_eval_names = [eval_model_name(name) for name in model_list if name != args.source_model]
+    target_model_names = [name for name in model_list if name != args.source_model]
+    for model_name, eval_name in zip(target_model_names, target_eval_names):
+        row[f'{eval_name}_TR'] = attack_results[model_name]['txt_r1']
+        row[f'{eval_name}_IR'] = attack_results[model_name]['img_r1']
+    row['BB_TR'] = round(sum(attack_results[name]['txt_r1'] for name in target_model_names) / len(target_model_names), 2)
+    row['BB_IR'] = round(sum(attack_results[name]['img_r1'] for name in target_model_names) / len(target_model_names), 2)
+
+    reference = load_no_defense_reference(output_dir)
+    if reference is None:
+        row['Clean_TR_R1_drop'] = 0.0 if args.defense == 'none' else 'NA'
+        row['Clean_IR_R1_drop'] = 0.0 if args.defense == 'none' else 'NA'
+        row['ASR_TR_drop'] = 0.0 if args.defense == 'none' else 'NA'
+        row['ASR_IR_drop'] = 0.0 if args.defense == 'none' else 'NA'
+    else:
+        row['Clean_TR_R1_drop'] = round(float(reference['Clean_TR_R1']) - float(row['Clean_TR_R1']), 2)
+        row['Clean_IR_R1_drop'] = round(float(reference['Clean_IR_R1']) - float(row['Clean_IR_R1']), 2)
+        row['ASR_TR_drop'] = round(float(reference['BB_TR']) - float(row['BB_TR']), 2)
+        row['ASR_IR_drop'] = round(float(reference['BB_IR']) - float(row['BB_IR']), 2)
+    row['avg_modified_words'] = round(defense_stats['adv_modified_words'] / max(defense_stats['adv_text_total'], 1), 4)
+    row['avg_modification_rate'] = round(
+        defense_stats['adv_modified_words'] / max(defense_stats['adv_total_words'], 1), 6)
+    row['clean_text_modified_ratio'] = round(
+        defense_stats['clean_text_modified'] / max(defense_stats['clean_text_total'], 1), 6)
+
+    path = output_dir / defense_csv_name()
+    with open(path, 'w', newline='', encoding='utf-8') as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row.keys()))
+        writer.writeheader()
+        writer.writerow(row)
+    print(f'Saved defense summary to {path}')
+
+
+@torch.no_grad()
+def extract_albef_consistency_features(model, tokenizer, data_loader, normalize, device):
+    num_images = len(data_loader.dataset.ann)
+    num_texts = len(data_loader.dataset.text)
+    image_features = torch.zeros(num_images, config['embed_dim'])
+    text_features = torch.zeros(num_texts, config['embed_dim'])
+    for images, texts_group, image_ids, text_ids_groups in tqdm(
+            data_loader, desc='Calibrating cross-modal detector'):
+        texts, text_ids, _, _ = build_batch_mapping(texts_group, text_ids_groups)
+        images = images.to(device)
+        text_inputs = tokenizer(texts, padding='max_length', truncation=True,
+                                max_length=30, return_tensors='pt').to(device)
+        image_output = model.inference_image(normalize(images))
+        text_output = model.inference_text(text_inputs)
+        image_features[image_ids] = image_output['image_feat'].cpu().float()
+        text_features[text_ids] = text_output['text_feat'].cpu().float()
+    return image_features.numpy(), text_features.numpy()
+
+
+def calibrate_cross_modal_detector(model, tokenizer, normalize, device):
+    if args.source_model != 'ALBEF':
+        raise ValueError('--defense cross_modal currently uses ALBEF as the fixed detector and requires '
+                         '--source_model ALBEF.')
+    if not args.defense_validation_annotation:
+        raise ValueError('--defense cross_modal requires --defense_validation_annotation.')
+    validation_dataset = paired_dataset(args.defense_validation_annotation, source_transform,
+                                        config['image_root'])
+    validation_loader = DataLoader(validation_dataset, batch_size=args.batch_size, num_workers=4,
+                                   collate_fn=validation_dataset.collate_fn)
+    image_features, text_features = extract_albef_consistency_features(
+        model, tokenizer, validation_loader, normalize, device)
+    thresholds = validation_thresholds(
+        image_features, text_features, validation_dataset.img2txt, validation_dataset.txt2img)
+    print('Validation-calibrated cross-modal thresholds:', thresholds)
+    return thresholds
+
+
+def save_cross_modal_detection(clean_record, adversarial_record, clean_rank_indices,
+                               attack_results, dataset, thresholds, num_image, num_text):
+    clean_image_features = clean_record['ALBEF']['image_feats'].numpy()
+    clean_text_features = clean_record['ALBEF']['text_feats'].numpy()
+    adversarial_image_features = adversarial_record['ALBEF']['image_feats'].numpy()
+    adversarial_text_features = adversarial_record['ALBEF']['text_feats'].numpy()
+    clean_tr_scores, clean_ir_scores = paired_consistency_scores(
+        clean_image_features, clean_text_features, dataset.img2txt, dataset.txt2img)
+    adversarial_tr_scores, adversarial_ir_scores = paired_consistency_scores(
+        adversarial_image_features, adversarial_text_features, dataset.img2txt, dataset.txt2img)
+    adversarial_tr_rank, adversarial_ir_rank = get_rank_indices(
+        adversarial_record['ALBEF']['score_matrix_i2t'],
+        adversarial_record['ALBEF']['score_matrix_t2i'], dataset.img2txt, dataset.txt2img)
+    rows = []
+    for direction, clean_scores, adversarial_scores, clean_success, adversarial_success, asr_key in [
+            ('TR', clean_tr_scores, adversarial_tr_scores,
+             clean_rank_indices['ALBEF']['tr'][1], adversarial_tr_rank[1], 'txt_r1'),
+            ('IR', clean_ir_scores, adversarial_ir_scores,
+             clean_rank_indices['ALBEF']['ir'][1], adversarial_ir_rank[1], 'img_r1')]:
+        metrics = detection_metrics(clean_scores, adversarial_scores, thresholds[direction])
+        rejected = metrics.pop('_adversarial_rejected')
+        rows.append({
+            'defense': 'cross_modal_detection',
+            'detector_model': 'ALBEF',
+            'dataset': config['dataset'],
+            'validation_annotation': args.defense_validation_annotation,
+            'direction': direction,
+            **metrics,
+            'ASR_before_rejection': attack_results['ALBEF'][asr_key],
+            'effective_ASR_after_rejection': effective_asr(
+                clean_success, adversarial_success, rejected),
+            'num_clean_queries': num_image if direction == 'TR' else num_text,
+            'num_adversarial_queries': num_image if direction == 'TR' else num_text,
+        })
+    path = Path(args.defense_output_dir) / 'cross_modal_detection.csv'
+    save_detection_csv(path, rows)
+    print(f'Saved cross-modal detection summary to {path}')
+
+
 def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, data_loader, target_loader,
              device, config):
     if args.source_model not in ['ALBEF', 'TCL', 'BLIP', 'XVLM', 'ViT-B/16', 'RN101']:
@@ -679,6 +1072,13 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
     adv_text_examples = [None] * num_text if args.diagnostic_examples > 0 else None
     diagnostic_records = []
     clean_record = {model_name: {} for model_name in model_list} if args.rank_index_mode == 'current' else None
+    cross_modal_thresholds = None
+    api_exporter = None
+    if args.export_api_samples:
+        export_dir = Path(args.api_export_dir) if args.api_export_dir else RUN_OUTPUT_DIR / 'api_blackbox_samples'
+        api_exporter = ApiSampleExporter(
+            export_dir, config['dataset'], args.source_model, args.config, args.eps,
+            limit=args.api_export_limit)
 
     for model_name in model_list:
         if model_name == 'BLIP':
@@ -721,6 +1121,12 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                 clean_record[model_name]['text_feats'] = torch.zeros(
                     num_text, record[model_name]['model'].visual.output_dim)
 
+    if args.defense == 'cross_modal':
+        if clean_record is None:
+            raise ValueError('--defense cross_modal requires --rank_index_mode current.')
+        cross_modal_thresholds = calibrate_cross_modal_detector(
+            record['ALBEF']['model'], tokenizer, images_normalize, device)
+
     if args.visualize_examples > 0 or args.diagnostic_examples > 0:
         clean_source_image_feats = torch.zeros_like(record[args.source_model]['image_feats'])
         clean_source_text_feats = torch.zeros_like(record[args.source_model]['text_feats'])
@@ -745,6 +1151,12 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
             source_model, tokenizer, text_helper, images, texts, txt2img, img2txt,
             target_imgs, target_texts, target_img2txt, images_normalize, scales,
             min_norm, max_norm, device, collect_trace=collect_trace)
+        if api_exporter is not None:
+            api_exporter.write_batch(
+                images, source_adv_images, images_ids, texts, adv_texts,
+                texts_ids, img2txt, data_loader.dataset)
+        eval_adv_texts = apply_text_defense(adv_texts, is_clean=False)
+        eval_clean_texts = apply_text_defense(texts, is_clean=True) if clean_record is not None else texts
 
         if adv_text_examples is not None:
             for text_id, adv_text in zip(texts_ids, adv_texts):
@@ -781,13 +1193,14 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                     if model_name == 'XVLM' and model_adv_images.shape[-2:] != xvlm_image_size:
                         model_adv_images = F.interpolate(model_adv_images, size=xvlm_image_size, mode='bicubic',
                                                          align_corners=False)
+                    model_adv_images = apply_image_defense(model_adv_images, images_ids)
                     adv_images_norm = images_normalize(model_adv_images)
                     if model_name == 'BLIP':
-                        adv_texts_input = blip_tokenizer(adv_texts, padding='max_length', truncation=True,
+                        adv_texts_input = blip_tokenizer(eval_adv_texts, padding='max_length', truncation=True,
                                                          max_length=30, return_tensors="pt").to(device)
                         record[model_name]['text_ids'].append(adv_texts_input.input_ids)
                     else:
-                        adv_texts_input = tokenizer(adv_texts, padding='max_length', truncation=True, max_length=30,
+                        adv_texts_input = tokenizer(eval_adv_texts, padding='max_length', truncation=True, max_length=30,
                                                     return_tensors="pt").to(device)
                     output_img = record[model_name]['model'].inference_image(adv_images_norm)
                     output_txt = record[model_name]['model'].inference_text(adv_texts_input)
@@ -798,7 +1211,8 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                     record[model_name]['text_atts'][texts_ids] = adv_texts_input.attention_mask.cpu().detach()
                 else:
                     model_adv_images = t_adv_imgs if args.source_model in ['ALBEF', 'TCL', 'XVLM', 'BLIP'] else source_adv_images
-                    output = record[model_name]['model'].inference(images_normalize(model_adv_images), adv_texts)
+                    model_adv_images = apply_image_defense(model_adv_images, images_ids)
+                    output = record[model_name]['model'].inference(images_normalize(model_adv_images), eval_adv_texts)
                     record[model_name]['image_feats'][images_ids] = output['image_feat'].cpu().float().detach()
                     record[model_name]['text_feats'][texts_ids] = output['text_feat'].cpu().float().detach()
 
@@ -808,13 +1222,14 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                         if model_name == 'XVLM' and model_clean_images.shape[-2:] != xvlm_image_size:
                             model_clean_images = F.interpolate(model_clean_images, size=xvlm_image_size,
                                                                mode='bicubic', align_corners=False)
+                        model_clean_images = apply_image_defense(model_clean_images, images_ids)
                         clean_images_norm = images_normalize(model_clean_images)
                         if model_name == 'BLIP':
-                            clean_texts_input = blip_tokenizer(texts, padding='max_length', truncation=True,
+                            clean_texts_input = blip_tokenizer(eval_clean_texts, padding='max_length', truncation=True,
                                                                max_length=30, return_tensors="pt").to(device)
                             clean_record[model_name]['text_ids'].append(clean_texts_input.input_ids)
                         else:
-                            clean_texts_input = tokenizer(texts, padding='max_length', truncation=True,
+                            clean_texts_input = tokenizer(eval_clean_texts, padding='max_length', truncation=True,
                                                           max_length=30, return_tensors="pt").to(device)
                         clean_output_img = record[model_name]['model'].inference_image(clean_images_norm)
                         clean_output_txt = record[model_name]['model'].inference_text(clean_texts_input)
@@ -825,7 +1240,9 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                         clean_record[model_name]['text_atts'][texts_ids] = clean_texts_input.attention_mask.cpu().detach()
                     else:
                         model_clean_images = t_clean_imgs if args.source_model in ['ALBEF', 'TCL', 'XVLM', 'BLIP'] else images
-                        clean_output = record[model_name]['model'].inference(images_normalize(model_clean_images), texts)
+                        model_clean_images = apply_image_defense(model_clean_images, images_ids)
+                        clean_output = record[model_name]['model'].inference(images_normalize(model_clean_images),
+                                                                             eval_clean_texts)
                         clean_record[model_name]['image_feats'][images_ids] = clean_output['image_feat'].cpu().float().detach()
                         clean_record[model_name]['text_feats'][texts_ids] = clean_output['text_feat'].cpu().float().detach()
 
@@ -883,14 +1300,14 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                                                   data_loader.dataset.img2txt,
                                                   data_loader.dataset.txt2img)
             clean_rank_indices[eval_name] = {'tr': clean_tr, 'ir': clean_ir}
-        save_clean_rank_indices(clean_rank_indices, f'./outputs/{args.output}',
+        save_clean_rank_indices(clean_rank_indices, str(RUN_OUTPUT_DIR),
                                 config['dataset'], num_image, num_text)
 
     if clean_source_image_feats is not None and args.visualize_examples > 0:
         clean_scores = (clean_source_image_feats @ clean_source_text_feats.t()).numpy()
         image_only_adv_scores = (image_only_adv_source_feats @ clean_source_text_feats.t()).numpy()
         example_model_name = eval_model_name(args.source_model)
-        example_dir = os.path.join('outputs', args.output, 'retrieval_examples', example_model_name)
+        example_dir = RUN_OUTPUT_DIR / 'retrieval_examples' / example_model_name
         save_targeted_retrieval_examples(data_loader.dataset, adv_image_examples, clean_scores,
                                          image_only_adv_scores, example_dir, args.visualize_examples)
 
@@ -907,7 +1324,7 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                 clean_record[args.source_model]['text_feats'].t()
             ).numpy()
             diagnostic_clean_t2i = diagnostic_clean_i2t.T
-        diagnostic_dir = os.path.join('outputs', args.output, 'diagnostics', source_eval_name)
+        diagnostic_dir = RUN_OUTPUT_DIR / 'diagnostics' / source_eval_name
         save_retrieval_diagnostics(
             dataset=data_loader.dataset,
             records=diagnostic_records,
@@ -923,6 +1340,7 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
         )
 
     result = {}
+    attack_results = {}
     for model_name in model_list:
         eval_name = eval_model_name(model_name)
         record[model_name]['result'] = itm_eval(record[model_name]['score_matrix_i2t'],
@@ -931,6 +1349,7 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                                                 data_loader.dataset.txt2img,
                                                 eval_name,
                                                 None if clean_rank_indices is None else clean_rank_indices[eval_name])
+        attack_results[model_name] = record[model_name]['result']
         print('Performance on {}: \n {}'.format(model_name, record[model_name]['result']))
         result[model_name + ' i2t'] = [record[model_name]['result']['txt_r1'],
                                        record[model_name]['result']['txt_r5'],
@@ -939,10 +1358,15 @@ def eval_asr(record, ref_model, tokenizer, blip_tokenizer, target_transform, dat
                                        record[model_name]['result']['img_r5'],
                                        record[model_name]['result']['img_r10']]
 
-    save_dir = f'./outputs/{args.output}'
-    os.makedirs(save_dir, exist_ok=True)
     source_file_name = eval_model_name(args.source_model)
-    pd.DataFrame(result).to_excel(f"{save_dir}/{source_file_name}_{config['dataset']}.xlsx", index=False)
+    pd.DataFrame(result).to_excel(RUN_OUTPUT_DIR / f"{source_file_name}_{config['dataset']}.xlsx", index=False)
+    if args.defense == 'cross_modal':
+        save_cross_modal_detection(clean_record, record, clean_rank_indices, attack_results,
+                                   data_loader.dataset, cross_modal_thresholds, num_image, num_text)
+    save_defense_summary(clean_rank_indices, attack_results, num_image, num_text)
+    if api_exporter is not None:
+        api_exporter.close()
+        print(f'Saved {api_exporter.saved} API black-box samples to {api_exporter.output_dir}')
     torch.cuda.empty_cache()
     total_time = time.time() - start_time
     print('Evaluate time {}'.format(str(datetime.timedelta(seconds=int(total_time)))))
